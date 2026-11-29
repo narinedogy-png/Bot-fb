@@ -1044,7 +1044,7 @@ async function mergeRemoteMoneyData(tag) {
 }
 
 const defaultPageConfig = {
-  appId: '1611337127153323',
+  appId: process.env.FB_APP_ID || process.env.FB_APP || '1832683507423041',
   verifyToken: '14556456',
   pageAccessToken: '',
   pageId: '',
@@ -4479,7 +4479,7 @@ app.get('/', (req, res) => {
         }
 
         function loginWithFacebook() {
-            const appId = '1611337127153323';
+            const appId = '${process.env.FB_APP_ID || process.env.FB_APP || defaultPageConfig.appId}';
             const redirectUri = encodeURIComponent(window.location.origin + '/auth/facebook/callback');
             const scope = encodeURIComponent('pages_show_list,pages_messaging,pages_read_engagement,pages_read_user_content,pages_manage_engagement,pages_manage_metadata,pages_manage_posts');
             window.location.href = 'https://www.facebook.com/v19.0/dialog/oauth?client_id=' + appId + '&redirect_uri=' + redirectUri + '&scope=' + scope + '&auth_type=rerequest&response_type=token';
