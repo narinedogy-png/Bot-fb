@@ -1359,8 +1359,10 @@ function parseThaiSlipText(text, engText) {
   let accSure = uniqAcc.length >= 2; // เห็นครบทั้งบัญชีผู้โอน + ผู้รับ -> รู้ลำดับแน่นอน
   if (!accSure) { const seen = new Set(); uniqAcc = accEng.concat(accTha).filter(a => !seen.has(sig(a)) && seen.add(sig(a))); }
   // 👤 ชื่อ: บรรทัดที่ขึ้นต้นด้วยคำนำหน้า · ลำดับ: ผู้โอนก่อน แล้วผู้รับ (ตัดสัญลักษณ์/โลโก้ที่ OCR อ่านติดมาหน้าชื่อ เช่น "® นาย")
-  const names = lines.map(l => l.replace(/^[^\u0E01-\u0E2EA-Za-z]{1,6}(?=(?:นาย|นาง|น\.ส\.|ด\.ช\.|ด\.ญ\.|MR|MS|MISS|บจก|บริษัท|หจก|ร้าน|จาก|ไปยัง))/i, '').replace(/^(?:จาก|ไปยัง|ไป|ถึง|ผู้โอน|ผู้รับ|from|to)\s*[:：]?\s*/i, ''))
-    .filter(l => /^(นาย|นาง|น\.ส\.|นางสาว|ด\.ช\.|ด\.ญ\.|MR\.?|MRS\.?|MS\.?|MISS|บจก\.?|บริษัท|หจก\.?|ร้าน)\s*\S/i.test(l)).map(l => l.slice(0, 80));
+  // โลโก้ธนาคารหน้าชื่อ OCR อ่านเป็นสัญลักษณ์ + ช่องว่างยาว ๆ (เช่น "@๑            นายณัฐวุฒิ") -> ตัดทิ้งได้ยาวสุด 40 ตัว
+  const nameRows = lines.map((l, i) => ({ i, l: l.replace(/^[^\u0E01-\u0E2EA-Za-z]{1,40}(?=(?:นาย|นาง|น\.ส\.|ด\.ช\.|ด\.ญ\.|MR|MS|MISS|บจก|บริษัท|หจก|ร้าน|จาก|ไปยัง))/i, '').replace(/^(?:จาก|ไปยัง|ไป|ถึง|ผู้โอน|ผู้รับ|from|to)\s*[:：]?\s*/i, '') }))
+    .filter(x => /^(นาย|นาง|น\.ส\.|นางสาว|ด\.ช\.|ด\.ญ\.|MR\.?|MRS\.?|MS\.?|MISS|บจก\.?|บริษัท|หจก\.?|ร้าน)\s*\S/i.test(x.l)).map(x => ({ i: x.i, l: x.l.slice(0, 80) }));
+  const names = nameRows.map(x => x.l);
   // 📅 วันเวลา
   const dm = all.match(new RegExp('(\\d{1,2})\\s*' + TH_MON_RE + '\\s*(\\d{2,4})', 'i'));
   const tm = all.match(/(\d{1,2}):(\d{2})(?::\d{2})?/);
@@ -1369,12 +1371,20 @@ function parseThaiSlipText(text, engText) {
     || /\b(Transfer|Successful|Reference|Ref\.?\s*No|Kasikorn|Bangkok Bank|Krungthai|Krungsri|UOB|TMRW|SCB|ttb)\b/i.test(eng); // สลิปภาษาอังกฤษ (UOB TMRW)
   // ได้เลขบัญชีแค่ 1 เลข แต่สลิปมีทั้งผู้โอนและผู้รับ -> ไม่รู้ว่าเป็นของใคร (กันเอาบัญชีผู้โอนไปเทียบเป็นบัญชีผู้รับ)
   const ambiguous = !accSure && uniqAcc.length === 1 && (names.length >= 2 || toIdx >= 0);
+  // 👤 เห็นชื่อมีคำนำหน้าแค่ชื่อเดียว (ผู้โอนเป็นชื่ออังกฤษไม่มีคำนำหน้า เช่น กรุงศรี "WARAKORN SUKS")
+  // -> ถ้าชื่อนั้นอยู่หลังบรรทัดเลขบัญชีแรก (ของผู้โอน) หรืออยู่หลังคำว่า ไปยัง = ชื่อผู้รับ
+  let soloReceiver = '';
+  if (names.length === 1) {
+    const firstAcc = lines.findIndex(l => accList(l).length > 0);
+    const ni = nameRows[0].i;
+    if ((toIdx >= 0 && ni > toIdx) || (firstAcc >= 0 && ni > firstAcc && lines.slice(ni + 1).some(l => accList(l).length > 0))) soloReceiver = names[0];
+  }
   return {
     amount, transRef, dateText, looksSlip,
     receiverAccounts: accAfterTo.length ? accAfterTo.slice(0, 1) : ambiguous ? [] : (uniqAcc.length >= 2 ? uniqAcc.slice(1) : uniqAcc),
     senderAccount: uniqAcc.length >= 2 ? uniqAcc[0] : '',
-    receiverNameTh: names.length >= 2 ? names[1] : '',
-    senderName: names.length >= 2 ? names[0] : (names[0] || '')
+    receiverNameTh: names.length >= 2 ? names[1] : soloReceiver,
+    senderName: names.length >= 2 ? names[0] : (soloReceiver ? '' : (names[0] || ''))
   };
 }
 async function verifySlipWithGoogleVision(imageUrl, cfg) {
@@ -1850,6 +1860,11 @@ function nameOnlyCompare(want, got, fuzzy) {
   const wj = w.join(''), gj = g.join('');
   if (g.length === 1 && w.length >= 2 && g[0].length >= w[0].length + 1 && pre(wj, g[0])) return 'match'; // อ่านติดกัน "วราภรณ์แ"
   if (!eq(g[0], w[0])) {
+    // อ่านจากรูป: นามสกุลตรงเต็ม ๆ และชื่ออ่านเพี้ยนแค่ 1 ตัว (เช่น "ณัชวผฒิ" แทน "ณัฐวุฒิ" -> สระ ุ ถูกอ่านเป็น ผ)
+    if (fuzzy && w.length >= 2 && g.length >= 2) {
+      const gs = nameSkel(g[0]), ws = nameSkel(w[0]), gl = nameSkel(g.slice(1).join('')), wl = nameSkel(w.slice(1).join(''));
+      if (ws.length >= 3 && wl.length >= 3 && gl === wl && similarity(gs, ws) >= 0.75) return 'match';
+    }
     const best = Math.max(similarity(g[0], w[0]), similarity(gj, wj));
     return best < 0.5 ? 'mismatch' : 'unclear';
   }
