@@ -6106,7 +6106,9 @@ app.get('/', (req, res) => {
             });
             const data = await res.json();
             if(!data.success) alert('❌ ' + data.error);
+            else if(data.endedNames && data.endedNames.length) liveEndedNotice('⏹️ จบ session เดิมให้อัตโนมัติแล้ว: ' + data.endedNames.join(', '));
             refreshLive();
+            loadLiveList();
         }
 
         async function deleteLiveSession() {
@@ -8815,6 +8817,7 @@ app.post('/api/live/status', checkAuth, (req, res) => {
   if (!s) return res.json({ success: false, error: 'ไม่พบ session นี้' });
 
   const status = req.body.status;
+  const endedNames = [];
   if (status === 'ended') {
     s.status = 'ended';
     s.endedAt = Date.now();
@@ -8823,6 +8826,14 @@ app.post('/api/live/status', checkAuth, (req, res) => {
       const dup = Object.values(getLiveSessions(ctx.pageData)).find(x => x.id !== s.id && x.status === 'active' && x.videoId === s.videoId);
       if (dup) return res.json({ success: false, error: 'มี session อื่นที่ผูกกับไลฟ์นี้ทำงานอยู่แล้ว: ' + dup.name });
     }
+    // ⏹️ เปิด session นี้อีกครั้ง -> จบ session อื่นที่กำลังทำงานอยู่ของเพจนี้อัตโนมัติ
+    for (const old of Object.values(getLiveSessions(ctx.pageData))) {
+      if (old.id === s.id || old.status !== 'active') continue;
+      old.status = 'ended';
+      old.endedAt = Date.now();
+      endedNames.push(old.name);
+    }
+    if (endedNames.length) console.log('⏹️ [Live] เปิด session ' + s.name + ' -> จบ session เดิมอัตโนมัติ:', endedNames.join(', '));
     s.status = 'active';
     if (!s.firstStartedAt) s.firstStartedAt = s.startedAt; // จำเวลาที่กดเริ่มครั้งแรก ไม่ให้สลิปช่วงก่อนหน้าหายเมื่อกดเริ่มใหม่
     s.startedAt = Date.now();
@@ -8830,7 +8841,7 @@ app.post('/api/live/status', checkAuth, (req, res) => {
   } else {
     return res.json({ success: false, error: 'สถานะไม่ถูกต้อง' });
   }
-  res.json({ success: true });
+  res.json({ success: true, endedNames });
 });
 
 app.post('/api/live/delete', checkAuth, (req, res) => {
