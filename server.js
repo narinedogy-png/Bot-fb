@@ -1377,7 +1377,7 @@ function parseThaiSlipText(text, engText) {
   if (names.length === 1) {
     const firstAcc = lines.findIndex(l => accList(l).length > 0);
     const ni = nameRows[0].i;
-    if ((toIdx >= 0 && ni > toIdx) || (firstAcc >= 0 && ni > firstAcc && lines.slice(ni + 1).some(l => accList(l).length > 0))) soloReceiver = names[0];
+    if ((toIdx >= 0 && ni >= toIdx) || (firstAcc >= 0 && ni > firstAcc && lines.slice(ni + 1).some(l => accList(l).length > 0))) soloReceiver = names[0];
   }
   return {
     amount, transRef, dateText, looksSlip,
