@@ -3182,7 +3182,18 @@ app.get('/', (req, res) => {
     <title>ระบบจัดการ Multi-Page Bot ตอบคอมเมนต์อัตโนมัติ</title>
     <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
     <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <style> body { font-family: 'Sarabun', sans-serif; } </style>
+    <style> body { font-family: 'Sarabun', sans-serif; }
+    /* 📱 มือถือ (จอแคบกว่า 768px) */
+    @media (max-width: 767px) {
+        #app-main { padding: 0.75rem; }
+        #app-main .p-6 { padding: 1rem; }
+        #app-main .p-5 { padding: 0.875rem; }
+        #app-main table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+        #app-main .flex:not(.flex-col):not(.flex-nowrap) { flex-wrap: wrap; }
+        #app-main input, #app-main select, #app-main textarea { font-size: 16px; } /* กัน iPhone ซูมเองตอนแตะช่องกรอก */
+        #app-main button, #app-main a { min-height: 32px; }
+    }
+    </style>
 </head>
 <body class="bg-slate-100 text-slate-800 antialiased">
     <div id="auth-container" class="fixed inset-0 bg-slate-900/60 flex items-center justify-center z-50 p-4">
@@ -3237,11 +3248,15 @@ app.get('/', (req, res) => {
         </div>
     </div>
 
-    <div id="app-container" class="flex h-screen overflow-hidden hidden">
-        <aside class="w-64 bg-white border-r border-slate-200 flex flex-col z-20">
-            <div class="h-16 flex items-center justify-between px-6 border-b border-slate-100">
-                <span class="font-bold text-lg text-blue-600">FB Bot Manager</span>
-                <button type="button" onclick="logout()" class="text-xs text-rose-500 hover:underline font-semibold">ออกจากระบบ</button>
+    <div id="app-container" class="flex h-screen h-[100dvh] overflow-hidden hidden">
+        <div id="sidebar-backdrop" onclick="toggleSidebar(false)" class="fixed inset-0 bg-black/40 z-30 hidden md:hidden"></div>
+        <aside id="sidebar" class="fixed inset-y-0 left-0 w-72 max-w-[85vw] -translate-x-full transition-transform duration-200 md:static md:w-64 md:translate-x-0 bg-white border-r border-slate-200 flex flex-col z-40 md:z-20">
+            <div class="h-16 flex items-center justify-between gap-2 px-4 md:px-5 border-b border-slate-100">
+                <span class="font-bold text-lg text-blue-600 whitespace-nowrap">FB Bot Manager</span>
+                <div class="flex items-center gap-3">
+                    <button type="button" onclick="logout()" class="text-xs text-rose-500 hover:underline font-semibold whitespace-nowrap">ออกจากระบบ</button>
+                    <button type="button" onclick="toggleSidebar(false)" class="md:hidden text-slate-500 text-xl leading-none px-1" aria-label="ปิดเมนู">✕</button>
+                </div>
             </div>
             
             <div class="p-4 border-b border-slate-100 bg-slate-50 space-y-2">
@@ -3265,15 +3280,16 @@ app.get('/', (req, res) => {
         </aside>
 
         <div class="flex-1 flex flex-col min-w-0 overflow-hidden">
-            <header class="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-6 z-10">
-                <h1 id="page-title" class="text-lg font-bold text-slate-700">กำลังจัดการเพจ: <span id="header-page-name" class="text-blue-600">ยังไม่ได้เลือกเพจ</span> <span id="db-status" class="ml-2 text-xs font-medium text-slate-400"></span></h1>
-                <div class="flex items-center gap-2">
-                    <span class="text-xs bg-emerald-100 text-emerald-700 px-2.5 py-1 rounded-full font-semibold">● User: <span id="current-username"></span></span>
-                    <button type="button" onclick="openChangePassword()" class="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded-full font-semibold">🔑 เปลี่ยนรหัสผ่าน</button>
+            <header class="h-16 bg-white border-b border-slate-200 flex items-center justify-between gap-2 px-3 md:px-6 z-10">
+                <button type="button" onclick="toggleSidebar(true)" class="md:hidden shrink-0 w-10 h-10 flex items-center justify-center rounded-lg border border-slate-200 text-slate-700 text-xl" aria-label="เปิดเมนู">☰</button>
+                <h1 id="page-title" class="flex-1 min-w-0 truncate text-sm md:text-lg font-bold text-slate-700">กำลังจัดการเพจ: <span id="header-page-name" class="text-blue-600">ยังไม่ได้เลือกเพจ</span> <span id="db-status" class="ml-2 text-xs font-medium text-slate-400"></span></h1>
+                <div class="flex items-center gap-2 shrink-0">
+                    <span class="hidden sm:inline text-xs bg-emerald-100 text-emerald-700 px-2.5 py-1 rounded-full font-semibold">● User: <span id="current-username"></span></span>
+                    <button type="button" onclick="openChangePassword()" class="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded-full font-semibold">🔑<span class="hidden sm:inline"> เปลี่ยนรหัสผ่าน</span></button>
                 </div>
             </header>
 
-            <main class="flex-1 overflow-y-auto p-6">
+            <main id="app-main" class="flex-1 overflow-y-auto p-6">
                 <div id="tab-dashboard" class="space-y-6">
                     <div id="bot-switch-card" class="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-3">
                         <div>
@@ -7315,7 +7331,16 @@ app.get('/', (req, res) => {
         }
         // =========================================================
 
+        // 📱 เมนูซ้ายบนมือถือ: เลื่อนออกมาทับหน้า · กดนอกเมนู/เลือกเมนูแล้วปิดเอง
+        function toggleSidebar(open) {
+            const sb = document.getElementById('sidebar'), bd = document.getElementById('sidebar-backdrop');
+            if (!sb) return;
+            sb.classList.toggle('-translate-x-full', !open);
+            if (bd) bd.classList.toggle('hidden', !open);
+        }
         function switchTab(tabId) {
+            if (window.innerWidth < 768) toggleSidebar(false);
+            const mainEl = document.getElementById('app-main'); if (mainEl) mainEl.scrollTop = 0;
             ['dashboard', 'slip', 'sliphistory', 'broadcast', 'live', 'beemove', 'webhook'].forEach(id => {
                 document.getElementById('tab-' + id).classList.add('hidden');
                 document.getElementById('nav-' + id).className = "flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-50";
