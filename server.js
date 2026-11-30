@@ -315,39 +315,6 @@ function auctionAmountForRaw(session, uid, at) {
 // 🔄 ดึงคอมเมนต์ล่าสุดของไลฟ์จาก Facebook โดยตรง แล้วเติมราคาบิด/สัญญาณปิดที่ Webhook ส่งมาไม่ครบ
 // (ระหว่างไลฟ์ Facebook อาจส่ง Webhook คอมเมนต์ช้า หรือตกหล่นบางคอมเมนต์)
 // ⚡ หลายคนกด 1 พร้อมกัน: ใช้ผลดึงคอมเมนต์ครั้งเดียวกัน (ภายใน 2.5 วิ) ไม่ยิง Facebook ซ้ำทุกคน
-// ⏱️ เวลาในวิดีโอไลฟ์ (live_broadcast_timestamp) แทนเวลาที่ Facebook รับคอมเมนต์
-// คนดูเห็นภาพช้ากว่าคนไลฟ์ 5-20 วิ -> พิมพ์ราคา "ก่อน" เห็นสัญญาณปิดในจอ แต่คอมเมนต์ไปถึง Facebook "หลัง" สัญญาณปิด
-// Facebook เรียงแชทสดตามเวลาในวิดีโอ ระบบจึงแปลงเวลาคอมเมนต์คนดูกลับเป็นเวลาของคนไลฟ์ ให้ลำดับตรงกับที่เห็นใน Facebook
-// liveT0 = เวลาเริ่มไลฟ์โดยประมาณ = ค่าน้อยสุดของ (เวลาที่คอมเมนต์ถึง − วินาทีในวิดีโอ) ของทุกคอมเมนต์ (คนที่ดีเลย์น้อยสุด ≈ คนไลฟ์)
-function noteLiveT0(ls, createdMs, bts) {
-  if (!ls || !(createdMs > 0) || !(Number(bts) >= 0)) return;
-  const t0 = createdMs - Number(bts) * 1000;
-  if (!(ls.liveT0 > 0) || t0 < ls.liveT0) ls.liveT0 = t0;
-}
-function liveMappedTime(ls, createdMs, bts) {
-  if (!ls || !(ls.liveT0 > 0) || !(Number(bts) >= 0)) return createdMs;
-  const m = ls.liveT0 + Number(bts) * 1000;
-  // ใช้เฉพาะกรณีคอมเมนต์ถึงช้ากว่าภาพไม่เกิน 60 วิ (ค่าผิดปกติ = ใช้เวลาเดิม)
-  return (m <= createdMs && createdMs - m <= 60000) ? m : createdMs;
-}
-async function fetchLiveBroadcastTs(token, commentId) {
-  if (!token || !commentId) return null;
-  try {
-    const r = await axios.get('https://graph.facebook.com/v19.0/' + encodeURIComponent(commentId), { params: { fields: 'live_broadcast_timestamp', access_token: token }, timeout: 4000 });
-    const v = r.data && r.data.live_broadcast_timestamp;
-    return v === undefined || v === null ? null : Number(v);
-  } catch (e) { return null; }
-}
-// ปรับเวลาของรายการราคา/กด 1 ที่เพิ่งบันทึก ให้เป็นเวลาในวิดีโอ (ทำเบื้องหลัง ไม่หน่วงการตอบลูกค้า)
-function remapLiveCommentTimes(ls, token, commentId, createdMs, refs) {
-  return fetchLiveBroadcastTs(token, commentId).then(bts => {
-    if (bts === null) return;
-    noteLiveT0(ls, createdMs, bts);
-    const m = liveMappedTime(ls, createdMs, bts);
-    for (const r of refs) { if (!r) continue; r.bts = bts; if ('time' in r) r.time = m; if ('at' in r) r.at = m; }
-    if (m !== createdMs && Array.isArray(ls.bidLog)) ls.bidLog.sort((x, y) => x.time - y.time);
-  }).catch(() => {});
-}
 const auctionSyncInflight = new WeakMap();
 function syncAuctionFromGraph(pageData, ls, objectId, pageIds) {
   const cur = auctionSyncInflight.get(ls);
@@ -360,7 +327,7 @@ async function syncAuctionFromGraphNow(pageData, ls, objectId, pageIds) {
   const token = pageData.config.pageAccessToken;
   if (!token || !objectId) return 0;
   const r = await axios.get('https://graph.facebook.com/v19.0/' + encodeURIComponent(objectId) + '/comments', {
-    params: { order: 'reverse_chronological', filter: 'stream', limit: 100, fields: 'id,message,created_time,live_broadcast_timestamp,from{id,name}', access_token: token }, timeout: 8000
+    params: { order: 'reverse_chronological', filter: 'stream', limit: 100, fields: 'id,message,created_time,from{id,name}', access_token: token }, timeout: 8000
   });
   const list = ((r.data && r.data.data) || []).slice().reverse();
   if (!Array.isArray(ls.bidLog)) ls.bidLog = [];
@@ -368,11 +335,8 @@ async function syncAuctionFromGraphNow(pageData, ls, objectId, pageIds) {
   if (!Array.isArray(ls.auctionCloseIds)) ls.auctionCloseIds = [];
   const knownBid = new Set(ls.bidLog.map(b => b.cid).filter(Boolean));
   let added = 0;
-  for (const cm of list) noteLiveT0(ls, Date.parse(cm.created_time) || 0, cm.live_broadcast_timestamp);
   for (const cm of list) {
-    const t0c = Date.parse(cm.created_time) || 0;
-    const isPageCm = pageIds.includes(String((cm.from && cm.from.id) || ''));
-    const t = isPageCm ? t0c : liveMappedTime(ls, t0c, cm.live_broadcast_timestamp);
+    const t = Date.parse(cm.created_time) || 0;
     const fid = String((cm.from && cm.from.id) || '');
     if (!t) continue;
     if (fid && pageIds.includes(fid)) {
@@ -10413,7 +10377,6 @@ app.post('/webhook', async (req, res) => {
                   const at = comment.created_time ? Number(comment.created_time) * 1000 || Date.now() : Date.now();
                   if (!Array.isArray(ls.auctionCloses)) ls.auctionCloses = [];
                   ls.auctionCloses.push(at);
-                  if (comment.comment_id) fetchLiveBroadcastTs(targetRecord.pageData.config.pageAccessToken, comment.comment_id).then(bts => noteLiveT0(ls, at, bts)).catch(() => {});
                   if (!Array.isArray(ls.auctionCloseIds)) ls.auctionCloseIds = [];
                   if (comment.comment_id) { ls.auctionCloseIds.push(comment.comment_id); if (ls.auctionCloseIds.length > 500) ls.auctionCloseIds.splice(0, 100); }
                   ls.auctionCloses.sort((x, y) => x - y);
@@ -10452,14 +10415,11 @@ app.post('/webhook', async (req, res) => {
                 if (comment.post_id) prev.lastPostId = comment.post_id;
                 if (bidAmount !== null) {
                   if (!Array.isArray(prev.bids)) prev.bids = [];
-                  const bidRef = { amount: bidAmount, time: commentAt };
-                  prev.bids.push(bidRef);
+                  prev.bids.push({ amount: bidAmount, time: commentAt });
                   if (prev.bids.length > 30) prev.bids.shift();
                   prev.lastBid = bidAmount;
                   if (!Array.isArray(liveSession.bidLog)) liveSession.bidLog = [];
-                  const logRef = { uid: senderId, name: comment.from?.name || '', amount: bidAmount, time: commentAt, cid: comment.comment_id || '' };
-                  liveSession.bidLog.push(logRef);
-                  if (comment.comment_id) remapLiveCommentTimes(liveSession, cfg.pageAccessToken, comment.comment_id, commentAt, [bidRef, logRef]);
+                  liveSession.bidLog.push({ uid: senderId, name: comment.from?.name || '', amount: bidAmount, time: commentAt, cid: comment.comment_id || '' });
                   if (liveSession.bidLog.length > 3000) liveSession.bidLog.splice(0, 500);
                 }
                 if (!prev.psid) prev.psid = getPsidMap(targetRecord.pageData).get(senderId) || '';
@@ -10481,12 +10441,9 @@ app.post('/webhook', async (req, res) => {
             // เดิมถ้า Webhook คอมเมนต์ราคาตกหล่น ผู้ชนะองค์ใหม่จะติดคูลดาวน์และไม่ได้ข้อความเข้าแชท
             const hasNewBid = auctionOn;
             // 🔨 จดเวลาที่แต่ละคนกด 1 ทันทีที่คอมเมนต์เข้ามา (ใช้ตัดสินว่าใครกดก่อน)
-            let pressRef = null, pressRemap = null;
             if (auctionOn && isMatched && senderId && liveSession) {
               if (!Array.isArray(liveSession.auctionPresses)) liveSession.auctionPresses = [];
-              pressRef = { uid: String(senderId), name: comment.from?.name || '', at: commentAt };
-              liveSession.auctionPresses.push(pressRef);
-              if (comment.comment_id) pressRemap = remapLiveCommentTimes(liveSession, cfg.pageAccessToken, comment.comment_id, commentAt, [pressRef]);
+              liveSession.auctionPresses.push({ uid: String(senderId), name: comment.from?.name || '', at: commentAt });
               if (liveSession.auctionPresses.length > 500) liveSession.auctionPresses.splice(0, 100);
             }
             const inCooldown = !!(isMatched && !hasNewBid && cooldownMs && cRec && cRec.lastRepliedAt && Date.now() - cRec.lastRepliedAt < cooldownMs);
@@ -10516,18 +10473,15 @@ app.post('/webhook', async (req, res) => {
                   try { await syncAuctionFromGraph(pageDataRef, liveSession, comment.post_id || comment.video_id, [String(pageId), String(configStore.pageId || '')]); }
                   catch (e) { console.error('⚠️ [Auction] ดึงคอมเมนต์จาก Facebook ไม่สำเร็จ', graphErrorMessage(e)); }
                   const c = liveSession.commenters.get(senderId);
-                  // ⏱️ เวลากด 1 ตามเวลาในวิดีโอไลฟ์ (ให้ลำดับกับสัญญาณปิดตรงกับที่เห็นใน Facebook)
-                  if (pressRemap) await pressRemap;
-                  const pressAt = (pressRef && pressRef.at) || commentAt;
-                  let win = auctionAmountFor(liveSession, senderId, pressAt);
+                  let win = auctionAmountFor(liveSession, senderId, commentAt);
                   let waitWarn = '';
                   if (win && win.waitAdmin) { waitWarn = win.warning; win = null; }
                   // ลูกค้ากด 1 ซ้ำภายใน 1 นาที หลังกด 1 ครั้งแรก -> ถือเป็นคอมเมนต์ซ้ำ ไม่ส่งข้อความ/ไม่บวกยอด
                   // (มีสัญญาณปิดรอบใหม่คั่นระหว่าง 2 ครั้ง = ชนะคนละองค์ ไม่ถือว่าซ้ำ)
                   // (ใช้เวลากด 1 ครั้งล่าสุด ไม่ว่าครั้งนั้นจะได้ยอดหรือได้ "รอแอดมิน")
                   const lastPress = c ? (c.lastPressAt || c.lastWinAt || 0) : 0;
-                  const newLotBetween = c && lastPress && (liveSession.auctionCloses || []).some(t => t > lastPress && t <= pressAt);
-                  if (c && lastPress && pressAt >= lastPress && pressAt - lastPress <= 60000 && !newLotBetween) {
+                  const newLotBetween = c && lastPress && (liveSession.auctionCloses || []).some(t => t > lastPress && t <= commentAt);
+                  if (c && lastPress && commentAt >= lastPress && commentAt - lastPress <= 60000 && !newLotBetween) {
                     c.dupPresses = (c.dupPresses || 0) + 1;
                     console.log('🔁 [Auction] ' + customerName + ' กด 1 ซ้ำ (ข้าม)');
                     return;
@@ -10536,9 +10490,9 @@ app.post('/webhook', async (req, res) => {
                   let nearWarn = '';
                   {
                     const closesAll = liveSession.auctionCloses || [];
-                    const before = (liveSession.auctionPresses || []).filter(p => p.uid !== String(senderId) && p.at <= pressAt && pressAt - p.at <= 40000
-                      && !(p.at === pressAt && String(p.uid) > String(senderId))
-                      && !closesAll.some(t => t > p.at && t <= pressAt));
+                    const before = (liveSession.auctionPresses || []).filter(p => p.uid !== String(senderId) && p.at <= commentAt && commentAt - p.at <= 40000
+                      && !(p.at === commentAt && String(p.uid) > String(senderId))
+                      && !closesAll.some(t => t > p.at && t <= commentAt));
                     if (before.length) {
                       const names = Array.from(new Set(before.map(p => p.name || p.uid))).slice(0, 3).join(', ');
                       nearWarn = 'กด 1 ตามหลัง ' + names + ' ไม่เกิน 40 วิ · รอแอดมินแจ้งยอด';
@@ -10560,14 +10514,14 @@ app.post('/webhook', async (req, res) => {
                   }
                   if (c) {
                     if (!Array.isArray(c.wins)) c.wins = [];
-                    c.wins.push({ amount: win ? win.amount : 0, time: pressAt, lot: win ? win.lot : 0, bidTime: win ? win.bidTime : 0, lotStart: win ? win.lotStart || 0 : 0, source: win ? win.source : '', dup: !!(win && win.dupLot), warning: win ? win.warning : (nearWarn || waitWarn || 'กด 1 แต่ไม่พบราคาที่บิด (ลงท้ายด้วย 0)'), commentId });
+                    c.wins.push({ amount: win ? win.amount : 0, time: commentAt, lot: win ? win.lot : 0, bidTime: win ? win.bidTime : 0, lotStart: win ? win.lotStart || 0 : 0, source: win ? win.source : '', dup: !!(win && win.dupLot), warning: win ? win.warning : (nearWarn || waitWarn || 'กด 1 แต่ไม่พบราคาที่บิด (ลงท้ายด้วย 0)'), commentId });
                     if (c.wins.length > 30) c.wins.shift();
-                    c.lastPressAt = pressAt;
+                    c.lastPressAt = commentAt;
                     // ⏳ กด 1 ก่อนสัญญาณปิด / รอแอดมิน = ไม่นับเป็นการชนะ (ไม่ตัดช่วงราคาที่บิดไว้ของรอบนี้)
                     if (win && win.amount > 0 && !win.dupLot) {
-                      c.lastWinAt = pressAt;
+                      c.lastWinAt = commentAt;
                       // ชนะจริงแล้ว -> คำเตือน "กด 1 ก่อนสัญญาณปิด" ของรอบเดียวกันไม่ต้องแสดง
-                      c.wins.forEach(w => { if (!(w.amount > 0) && w.time >= (win.lotStart || 0) && w.time < pressAt) w.ack = true; });
+                      c.wins.forEach(w => { if (!(w.amount > 0) && w.time >= (win.lotStart || 0) && w.time < commentAt) w.ack = true; });
                     }
                     if (win && win.lot) { if (!Array.isArray(c.wonLots)) c.wonLots = []; if (!c.wonLots.includes(win.lot)) c.wonLots.push(win.lot); if (c.wonLots.length > 100) c.wonLots.shift(); }
                     // 💰 บวกยอดประมูลเข้า "ยอดที่ต้องจ่าย" อัตโนมัติ (เช่น 380+1500)
