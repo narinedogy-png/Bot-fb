@@ -315,6 +315,70 @@ function auctionAmountForRaw(session, uid, at) {
 // 🔄 ดึงคอมเมนต์ล่าสุดของไลฟ์จาก Facebook โดยตรง แล้วเติมราคาบิด/สัญญาณปิดที่ Webhook ส่งมาไม่ครบ
 // (ระหว่างไลฟ์ Facebook อาจส่ง Webhook คอมเมนต์ช้า หรือตกหล่นบางคอมเมนต์)
 // ⚡ หลายคนกด 1 พร้อมกัน: ใช้ผลดึงคอมเมนต์ครั้งเดียวกัน (ภายใน 2.5 วิ) ไม่ยิง Facebook ซ้ำทุกคน
+// 🧹 คืนเวลาคอมเมนต์ที่โค้ดรุ่นก่อน (เรียงตามเวลาในวิดีโอ) เลื่อนไว้ ให้กลับเป็นเวลาที่ถึง Facebook (ลำดับเดียวกับแชทสด)
+// ทำครั้งเดียวต่อ session เฉพาะ session ที่มีรายการถูกเลื่อนเวลา (มีค่า bts ติดอยู่)
+const btsRepairState = new WeakMap();
+async function repairLiveBtsTimes(pageData, ls) {
+  const marked = (ls.bidLog || []).some(b => b.bts !== undefined) || (ls.auctionPresses || []).some(p => p.bts !== undefined);
+  if (!marked) return 0;
+  const st = btsRepairState.get(ls);
+  if (st && (st.running || Date.now() - st.at < 60000)) return 0;
+  btsRepairState.set(ls, { running: true, at: Date.now() });
+  try {
+    const token = pageData.config.pageAccessToken;
+    const objs = new Set([ls.videoId].filter(Boolean).map(String));
+    for (const c of ls.commenters.values()) if (c.lastPostId) objs.add(String(c.lastPostId));
+    const created = new Map(); // comment id -> เวลาที่ถึง Facebook
+    const byUid = new Map();   // uid -> [{t, bid}] คอมเมนต์ทั้งหมดของคนนี้
+    for (const obj of Array.from(objs).slice(0, 3)) {
+      let url = 'https://graph.facebook.com/v19.0/' + encodeURIComponent(obj) + '/comments';
+      let params = { order: 'chronological', filter: 'stream', limit: 100, fields: 'id,message,created_time,from{id}', access_token: token };
+      for (let page = 0; page < 30 && url; page++) {
+        const r = await axios.get(url, { params, timeout: 10000 });
+        for (const cm of (r.data && r.data.data) || []) {
+          const t = Date.parse(cm.created_time) || 0; if (!t) continue;
+          created.set(cm.id, t);
+          const fid = String((cm.from && cm.from.id) || '');
+          if (!fid) continue;
+          if (!byUid.has(fid)) byUid.set(fid, []);
+          byUid.get(fid).push({ t, bid: parseBid(cm.message) !== null });
+        }
+        url = r.data && r.data.paging && r.data.paging.next; params = undefined;
+      }
+    }
+    let fixed = 0;
+    for (const b of (ls.bidLog || [])) {
+      if (b.bts === undefined) continue;
+      const t = b.cid && created.get(b.cid);
+      if (!t) continue;
+      const c = ls.commenters.get(String(b.uid));
+      if (c && Array.isArray(c.bids)) { const cb = c.bids.find(x => x.amount === b.amount && x.time === b.time); if (cb) { cb.time = t; delete cb.bts; } }
+      b.time = t; delete b.bts; fixed++;
+    }
+    for (const p of (ls.auctionPresses || [])) {
+      if (p.bts === undefined) continue;
+      const list = (byUid.get(String(p.uid)) || []).filter(x => !x.bid && x.t >= p.at && x.t - p.at <= 60000);
+      if (!list.length) continue;
+      const t = list.reduce((m, x) => x.t < m ? x.t : m, Infinity);
+      const c = ls.commenters.get(String(p.uid));
+      if (c && Array.isArray(c.wins)) for (const w of c.wins) if (w.time === p.at) w.time = t;
+      if (c && c.lastPressAt === p.at) c.lastPressAt = t;
+      if (c && c.lastWinAt === p.at) c.lastWinAt = t;
+      p.at = t; delete p.bts; fixed++;
+    }
+    if (fixed) {
+      ls.bidLog.sort((x, y) => x.time - y.time);
+      for (const c of ls.commenters.values()) if (Array.isArray(c.bids)) c.bids.sort((x, y) => x.time - y.time);
+      console.log('🧹 [Auction] คืนเวลาคอมเมนต์ตามลำดับแชทสด ' + fixed + ' รายการ');
+    }
+    btsRepairState.set(ls, { running: false, at: Date.now() });
+    return fixed;
+  } catch (e) {
+    btsRepairState.set(ls, { running: false, at: Date.now() });
+    console.error('⚠️ [Auction] คืนเวลาคอมเมนต์ไม่สำเร็จ', e.message);
+    return 0;
+  }
+}
 const auctionSyncInflight = new WeakMap();
 function syncAuctionFromGraph(pageData, ls, objectId, pageIds) {
   const cur = auctionSyncInflight.get(ls);
@@ -8756,6 +8820,7 @@ app.get('/api/live/detail', checkAuth, (req, res) => {
   if (!ctx) return;
   const s = ctx.live;
   if (!s) return res.json({ success: false, error: 'ไม่พบ session นี้' });
+  repairLiveBtsTimes(ctx.pageData, s).catch(() => {}); // ทำเบื้องหลัง · รีเฟรชหน้าอีกครั้งจะเห็นลำดับที่แก้แล้ว
 
   const slipIdx = buildSlipIndex(ctx.pageData, s);
   const psidMap = getPsidMap(ctx.pageData);
