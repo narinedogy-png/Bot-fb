@@ -7408,7 +7408,7 @@ app.get('/', (req, res) => {
                             ? '✅ ' + x.host + ' · เวอร์ชัน ' + (x.version || '-') + ' · ' + (x.ready ? 'พร้อมอ่าน' : 'กำลังโหลดภาษา') + (x.queue ? ' · คิว ' + x.queue : '') + (x.memMB ? ' · แรม ' + x.memMB + ' MB' : '') + ' · ' + x.ms + ' ms'
                                 + (x.quickCheckWarn ? ' · ⚠️ ไม่ใช่ไฟล์ address-ocr (ถ้าใช้ slip-ocr ต้องตั้ง OCR_QUICK_CHECK=0)' : '')
                             : '❌ ' + x.host + ' · ' + x.error;
-                    }).join('\n') + (d.keyFrom === 'slip' ? '\n(ใช้รหัสลับเดียวกับ OCR สลิป)' : '') + (d.success ? '\nอ่านพร้อมกันได้ ' + d.servers.length + ' รูป · อย่าลืมกดบันทึก' : '');
+                    }).join('\\n') + (d.keyFrom === 'slip' ? '\\n(ใช้รหัสลับเดียวกับ OCR สลิป)' : '') + (d.success ? '\\nอ่านพร้อมกันได้ ' + d.servers.length + ' รูป · อย่าลืมกดบันทึก' : '');
                     out.style.whiteSpace = 'pre-line';
                 }
             } catch(e) {
