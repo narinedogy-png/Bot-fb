@@ -3430,6 +3430,18 @@ app.get('/', (req, res) => {
         </div>
     </div>
 
+    <!-- ⏳ กำลังดึงที่อยู่ (ปิดเองเมื่อเสร็จ) -->
+    <div id="buyers-wait-modal" class="hidden fixed inset-0 bg-slate-900/50 flex items-center justify-center z-50 p-4" role="dialog" aria-live="polite">
+        <div class="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6 text-center space-y-3">
+            <div id="bw-icon" class="mx-auto w-12 h-12 rounded-full border-4 border-indigo-100 border-t-indigo-600 animate-spin"></div>
+            <h3 id="bw-title" class="text-lg font-bold text-slate-800">กำลังดึงที่อยู่ โปรดรอสักครู่</h3>
+            <div id="bw-msg" class="text-xs text-slate-500 break-words"></div>
+            <div class="w-full h-2 bg-slate-100 rounded-full overflow-hidden"><div id="bw-bar" class="h-2 bg-indigo-600 rounded-full transition-all duration-300" style="width:0%"></div></div>
+            <div id="bw-count" class="text-xs font-semibold text-indigo-700"></div>
+            <button type="button" id="bw-hide" onclick="hideBuyersWait(true)" class="text-[11px] text-slate-400 hover:text-slate-600 underline">ซ่อนหน้าต่างนี้ (ระบบยังค้นหาต่อ)</button>
+        </div>
+    </div>
+
     <!-- 🗑️ ยืนยันลบเพจ (กันกดผิด) -->
     <div id="delpage-modal" class="hidden fixed inset-0 bg-slate-900/60 flex items-center justify-center z-50 p-4" onclick="if(event.target === this) closeDeletePage()">
         <div class="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6 space-y-4">
@@ -6688,6 +6700,45 @@ app.get('/', (req, res) => {
         const NL = String.fromCharCode(10);
         let buyersList = [];
         let buyersPoll = null;
+        // ⏳ หน้าต่าง "กำลังดึงที่อยู่ โปรดรอสักครู่": ขึ้นระหว่างค้นหาที่อยู่ · เสร็จแล้วปิดเอง
+        let buyersWaitHidden = false, buyersWaitTimer = null;
+        function liveTabVisible() { const t = document.getElementById('tab-live'); return !!t && !t.classList.contains('hidden'); }
+        function showBuyersWait(job) {
+            const m = document.getElementById('buyers-wait-modal');
+            if (!m) return;
+            if (buyersWaitTimer) { clearTimeout(buyersWaitTimer); buyersWaitTimer = null; }
+            if (buyersWaitHidden || !liveTabVisible()) { m.classList.add('hidden'); return; }
+            const icon = document.getElementById('bw-icon');
+            icon.className = 'mx-auto w-12 h-12 rounded-full border-4 border-indigo-100 border-t-indigo-600 animate-spin';
+            icon.textContent = '';
+            document.getElementById('bw-title').innerText = 'กำลังดึงที่อยู่ โปรดรอสักครู่';
+            document.getElementById('bw-msg').innerText = (job && job.message) ? job.message : 'กำลังเริ่มค้นหา...';
+            const total = (job && job.total) || 0, done = (job && job.done) || 0;
+            document.getElementById('bw-bar').style.width = (total ? Math.max(3, Math.round(done * 100 / total)) : 3) + '%';
+            document.getElementById('bw-count').innerText = total ? (done + ' / ' + total + ' คน') : '';
+            document.getElementById('bw-hide').classList.remove('hidden');
+            m.classList.remove('hidden');
+        }
+        function finishBuyersWait(job) {
+            const m = document.getElementById('buyers-wait-modal');
+            if (!m || m.classList.contains('hidden') || buyersWaitTimer) return;
+            // แสดงผลสั้น ๆ แล้วปิดเอง
+            const icon = document.getElementById('bw-icon');
+            icon.className = 'mx-auto w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center text-2xl';
+            icon.textContent = '✓';
+            document.getElementById('bw-title').innerText = 'ดึงที่อยู่เสร็จแล้ว';
+            document.getElementById('bw-msg').innerText = (job && job.message) || '';
+            document.getElementById('bw-bar').style.width = '100%';
+            document.getElementById('bw-count').innerText = (job && job.total) ? (job.done + ' / ' + job.total + ' คน') : '';
+            document.getElementById('bw-hide').classList.add('hidden');
+            buyersWaitTimer = setTimeout(function() { m.classList.add('hidden'); buyersWaitTimer = null; }, 1200);
+        }
+        function hideBuyersWait(byUser) {
+            if (byUser) buyersWaitHidden = true;
+            if (buyersWaitTimer) { clearTimeout(buyersWaitTimer); buyersWaitTimer = null; }
+            const m = document.getElementById('buyers-wait-modal');
+            if (m) m.classList.add('hidden');
+        }
         let buyersSelected = new Set();
         let buyersSeen = new Set();
         const BUYER_STATUS = {
@@ -6720,6 +6771,7 @@ app.get('/', (req, res) => {
 
         function resetBuyers() {
             if(buyersPoll) { clearInterval(buyersPoll); buyersPoll = null; }
+            hideBuyersWait(false); buyersWaitHidden = false;
             buyersList = [];
             buyersSelected = new Set();
             buyersSeen = new Set();
@@ -6731,9 +6783,14 @@ app.get('/', (req, res) => {
 
         async function fetchBuyers() {
             if(!currentLiveId) return;
-            const res = await fetch(liveUrl('/api/live/buyers/fetch', '&sid=' + currentLiveId), { method: 'POST' });
-            const d = await res.json();
-            if(!d.success) return alert('❌ ' + d.error);
+            buyersWaitHidden = false;
+            showBuyersWait(null);
+            let d;
+            try {
+                const res = await fetch(liveUrl('/api/live/buyers/fetch', '&sid=' + currentLiveId), { method: 'POST' });
+                d = await res.json();
+            } catch(e) { hideBuyersWait(false); return alert('❌ เชื่อมต่อเซิร์ฟเวอร์ไม่ได้'); }
+            if(!d.success) { hideBuyersWait(false); return alert('❌ ' + d.error); }
             if(buyersPoll) clearInterval(buyersPoll);
             buyersPoll = setInterval(function() { loadBuyers(true); }, 2000);
             loadBuyers();
@@ -6760,6 +6817,7 @@ app.get('/', (req, res) => {
                 }
                 btn.disabled = !!(job && job.running);
                 btn.classList.toggle('opacity-50', !!(job && job.running));
+                if (job && job.running) showBuyersWait(job); else finishBuyersWait(job);
 
                 const sj = d.shipJob;
                 lastShipJob = sj;
@@ -7705,6 +7763,7 @@ app.get('/', (req, res) => {
         }
         function switchTab(tabId) {
             if (window.innerWidth < 768) toggleSidebar(false);
+            if (tabId !== 'live' && typeof hideBuyersWait === 'function') hideBuyersWait(false);
             const mainEl = document.getElementById('app-main'); if (mainEl) mainEl.scrollTop = 0;
             ['dashboard', 'slip', 'sliphistory', 'broadcast', 'live', 'beemove', 'webhook'].forEach(id => {
                 document.getElementById('tab-' + id).classList.add('hidden');
