@@ -2773,6 +2773,41 @@ function countOcc(hay, needle) {
 }
 
 // ความคล้ายของคำ (ใช้กับชื่อตำบลที่ลูกค้าพิมพ์ผิดเล็กน้อย)
+// ตำแหน่งต้นคำที่มีบ้านเลขที่ (ตัวเลขชุดแรกที่ไม่ใช่รหัสไปรษณีย์) · คำก่อนหน้านี้มักเป็นชื่อผู้รับ · ไม่มี = -1
+function houseNoStart(raw) {
+  const re = /\d+/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    if (m[0].length === 5 && /^[1-9]/.test(m[0])) continue; // รหัสไปรษณีย์
+    let i = m.index;
+    while (i > 0 && !/[\s,]/.test(raw[i - 1])) i--;
+    return i;
+  }
+  return -1;
+}
+// แยกคำในที่อยู่ (เว้นวรรค/จุลภาค/ตัวเลข/เครื่องหมาย/คำนำหน้า ต./อ./จ.) -> คำแบบ compactTh
+function splitAddrWords(x) {
+  return String(x || '').split(/[\s,()\/\d\-:;"'“”‘’!?|]+|ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\./).map(compactTh).filter(Boolean);
+}
+// คำนี้คือชื่อตำบล r ไหม: ชื่อตรงตัว · บ้าน/หมู่บ้าน+ชื่อ · ชื่อที่พิมพ์ติดกับชื่ออำเภอ/จังหวัดของตำบลนั้น
+// (ไม่นับคำที่ยาวกว่า เช่น หมู่บ้าน "บ้านนากะชะ" ไม่ใช่ ต.บ้านนา · พิมพ์ผิด "บางปูกหม่" ไม่ใช่ ต.บางปู)
+function wordIsTambon(w, r) {
+  if (w === r.dn) return true;
+  const parts = [r.an, r.pn].filter(Boolean).sort((a, b) => b.length - a.length).reduce((x, n) => x.split(n).join(' '), w).split(/[\s|]+/).filter(Boolean);
+  return parts.some(p => p === r.dn || p === 'บ้าน' + r.dn || p === 'หมู่บ้าน' + r.dn);
+}
+function levDist(a, b) {
+  a = String(a); b = String(b);
+  const m = a.length, n = b.length;
+  if (!m || !n) return Math.max(m, n);
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[n];
+}
 function similarity(a, b) {
   a = String(a); b = String(b);
   if (!a || !b) return 0;
@@ -2884,7 +2919,7 @@ function sameNameTambonOnly(rows, r, hay, raw) {
   // คำที่อยู่ก่อนชื่ออำเภอต้องเป็นส่วนบ้านเลขที่/ซอย/ถนน (มีตัวเลข หรือขึ้นต้นด้วย ถ./ซ./ม.)
   // ถ้าเป็นคำไทยอื่น อาจเป็นชื่อตำบลที่พิมพ์ผิด/อยู่คนละรหัส -> ไม่เดา ให้แอดมินเลือกเอง
   const t = String(raw || '');
-  const i = t.indexOf(r.a);
+  const i = t.lastIndexOf(r.a); // ตัวท้ายสุด = ชื่ออำเภอ (ตัวแรกอาจอยู่ในชื่อตำบลอื่น เช่น ปากพนังฝั่งตะวันออก)
   if (i < 0) return true;
   const toks = t.slice(0, i).replace(/(อำเภอ|เขต|อ\.)\s*$/, '').trim().split(/[\s,]+/).filter(Boolean);
   const prev = toks[toks.length - 1] || '';
@@ -2900,13 +2935,51 @@ function smartThaiAddress(text, postcode) {
   if (thaiAddrDb) {
     const hay = compactTh(raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' '));
     const rows = zip && thaiAddrByZip.has(zip) ? thaiAddrByZip.get(zip) : thaiAddrDb;
-    let best = null, bestScore = 0;
+    const mdN = compactTh(String(marked.district || '').replace(/^(ตำบล|แขวง|ต\.)/, '')); // ต้องมีจุด (ชื่อที่ขึ้นต้นด้วย ต เช่น ต้นเปา)
+    // คำแต่ละคำในที่อยู่ (ตัดด้วยเว้นวรรค/จุลภาค/ตัวเลข/เครื่องหมาย/คำนำหน้า ต./อ./จ.)
+    const toks = splitAddrWords(raw);
+    const hs = houseNoStart(raw);
+    const toksAddr = hs > 0 ? splitAddrWords(raw.slice(hs)) : toks; // คำก่อนบ้านเลขที่ = ชื่อผู้รับ (นามสกุลอาจซ้ำชื่อตำบล)
+    // ชื่อตำบลยาวที่มีชื่อตำบลสั้นอยู่ข้างใน (เช่น ปากตะโก ⊃ ตะโก · บางแคเหนือ ⊃ บางแค) -> ไม่นับเป็นชื่อตำบลสั้น
+    const hitNames = Array.from(new Set(rows.filter(r => r.dn.length >= 2 && hay.includes(r.dn)).map(r => r.dn)));
+    const cutLonger = (t, dn) => hitNames.filter(n => n !== dn && n.includes(dn)).sort((a, b) => b.length - a.length).reduce((x, n) => x.split(n).join('|'), t);
+    // 🔎 ลูกค้าพิมพ์ชื่อตำบลนี้มาจริงไหม: ต้องเป็นคำทั้งคำ (หรือ บ้าน+ชื่อ / ติดกับชื่ออำเภอ/จังหวัด)
+    // ไม่ใช่แค่ส่วนหนึ่งของชื่ออำเภอ/จังหวัด/ชื่อหมู่บ้าน/ชื่อตำบลอื่นที่พิมพ์ผิด
+    // เดิม: "99 โพธิ์ไทร พิบูลมังสาหาร อุบลราชธานี" ได้ ต.พิบูล (อยู่ในชื่ออำเภอ) คะแนนเท่า ต.โพธิ์ไทร -> เลือกผิดโดยไม่เตือน
+    const typedTambon = (r) => {
+      const counted = [];
+      for (const t0 of toksAddr) {
+        const t = cutLonger(t0, r.dn);
+        if (!t.includes(r.dn)) continue;
+        if (t === r.dn || wordIsTambon(t, r)) counted.push(t0);
+      }
+      const drop = (x) => { const i = counted.indexOf(x); if (i >= 0) counted.splice(i, 1); };
+      const short = r.an.replace(/^เมือง/, '');
+      const aTok = toks.includes(r.an) ? r.an
+        : (r.an.startsWith('เมือง') && toks.includes('เมือง')) ? 'เมือง'
+        : (short !== r.an && toks.includes(short)) ? short : '';
+      if (aTok) drop(aTok); // คำนี้คือชื่ออำเภอ
+      drop(r.pn);           // คำนี้คือชื่อจังหวัด
+      return counted.length >= 1;
+    };
+    // ตำบลชื่อเดียวกับอำเภอ: นับเฉพาะคำที่เป็นชื่อนี้ทั้งคำ (ไม่นับที่ติดอยู่ในคำอื่น เช่น หนองสูงเหนือ / พิมพ์ผิด หนองสูงเคนือ)
+    const sameNameCount = (r) => {
+      let n = 0;
+      for (const t0 of toks) {
+        const t = cutLonger(t0, r.dn);
+        const c = countOcc(t, r.dn);
+        if (c && !t.split(r.dn).join('').split(r.pn).join('').replace(/\|/g, '')) n += c;
+      }
+      return n;
+    };
+    let best = null, bestScore = 0, tie = false;
     for (const r of rows) {
       let sc = 0;
       // ตำบลชื่อเดียวกับอำเภอ (เช่น ปากพะยูน) ต้องพบชื่อนั้น 2 ครั้ง หรือมี ต. นำหน้า จึงนับเป็นตำบล
       const dCount = countOcc(hay, r.dn);
-      const dHit = r.dn === r.an ? (dCount >= 2 || (marked.district && compactTh(marked.district) === r.dn) || sameNameTambonOnly(rows, r, hay, raw)) : dCount >= 1;
-      if (dHit) sc += 4;
+      const dHit = r.dn === r.an ? (dCount >= 1 && (sameNameCount(r) >= 2 || (marked.district && compactTh(marked.district) === r.dn) || sameNameTambonOnly(rows, r, hay, raw))) : dCount >= 1;
+      const dWeak = dHit && r.dn !== r.an && mdN !== r.dn && !typedTambon(r); // เจอแค่ในชื่ออำเภอ/จังหวัด/ชื่อตำบลอื่น
+      if (dHit) sc += dWeak ? 1 : 4;
       const amphoeShort = r.an.replace(/^เมือง/, '');
       let aHit = false;
       if (hay.includes(r.an)) { sc += 3; aHit = true; }
@@ -2916,10 +2989,11 @@ function smartThaiAddress(text, postcode) {
       if (zip && r.z === zip) sc += 2;
       // ให้ความสำคัญกับ marker ที่ลูกค้าพิมพ์มาเอง
       if (marked.district && compactTh(marked.district) === r.dn) sc += 2;
-      if (sc > bestScore) { best = { ...r, _dHit: dHit, _aHit: aHit, _fuzzy: false }; bestScore = sc; }
+      if (sc > bestScore) { best = { ...r, _dHit: dHit, _dWeak: dWeak, _aHit: aHit, _fuzzy: false }; bestScore = sc; tie = false; }
+      else if (sc === bestScore && best && dHit && !dWeak && (best.d !== r.d || best.a !== r.a)) tie = true; // ตำบล 2 ชื่อคะแนนเท่ากัน = ไม่ชัวร์
     }
     // ไม่พบชื่อตำบลตรงๆ: ลองหาคำที่คล้ายชื่อตำบลในรหัสไปรษณีย์เดียวกัน (พิมพ์ผิดเล็กน้อย)
-    if ((!best || !best._dHit) && zip && thaiAddrByZip.has(zip)) {
+    if ((!best || !best._dHit || best._dWeak) && zip && thaiAddrByZip.has(zip)) {
       const words = raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' ').split(/[\s,]+/).filter(w => w && !/\d/.test(w)).map(compactTh);
       let fz = null, fzSim = 0;
       for (const r of thaiAddrByZip.get(zip)) {
@@ -2950,7 +3024,9 @@ function smartThaiAddress(text, postcode) {
       rest = tidyStreet(rest);
       const parts = { address: rest, district: best.d, city: best.a, province: best.p, postal_code: best.z };
       // เดา = พิมพ์ตำบลผิด/ไม่มีตำบล/อำเภอไม่ตรง -> ให้แอดมินตรวจเลือกเอง
-      const guess = !!(best._fuzzy || !best._dHit || !best._aHit || (zip && best.z !== zip));
+      // ลูกค้าเขียน ต./แขวง ไว้ แต่ไม่ตรงกับตำบลที่ระบบเลือก (เช่น พิมพ์ผิด) = เดา (ยกเว้นมีหมู่/ซอย/ถนนติดท้ายชื่อ)
+      const mdBad = !!mdN && mdN !== best.dn && !(mdN.startsWith(best.dn) && /^(หมู่|ม|ซอย|ซ|ถนน|ถ)/.test(mdN.slice(best.dn.length)));
+      const guess = !!(best._fuzzy || !best._dHit || best._dWeak || (tie && !best._fuzzy) || mdBad || !best._aHit || (zip && best.z !== zip));
       return { ...parts, ok: true, source: 'db', guess, formatted: formatThaiAddress(parts) };
     }
   }
@@ -3073,7 +3149,7 @@ function sureTambonFromText(text, zip) {
 
   // 1) ลูกค้าเขียน ต./แขวง ไว้ -> เชื่อชื่อที่เขียนเป็นหลัก (ไม่เดาจากคำอื่นในที่อยู่)
   const marked = parseThaiAddress(raw, zip);
-  const md = compactTh(String(marked.district || '').replace(/^(ตำบล|แขวง|ต\.?)/, ''));
+  const md = compactTh(String(marked.district || '').replace(/^(ตำบล|แขวง|ต\.)/, '')); // ต้องมีจุด (ชื่อที่ขึ้นต้นด้วย ต เช่น ต.ตาเสา)
   if (md.length >= 2) {
     const ex = one(rows.filter(r => r.dn === md));
     if (ex) return ex;
@@ -3085,17 +3161,86 @@ function sureTambonFromText(text, zip) {
   }
 
   // 2) ไม่ได้เขียน ต./แขวง: ตัดชื่ออำเภอ/จังหวัดออก (กันตำบลชื่อซ้ำกับจังหวัด เช่น ต.นครนายก) แล้วหาชื่อตำบลที่เหลือ ต้องเจอชื่อเดียว
-  let hay = compactTh(raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' '));
+  // ชื่อผู้รับที่อยู่บรรทัดก่อนบรรทัดบ้านเลขที่ -> ไม่นับ (นามสกุลอาจซ้ำชื่อตำบล เช่น ใจดี)
+  let rawAddr = raw;
+  const hsn = houseNoStart(raw);
+  if (hsn > 0) { const nl = raw.lastIndexOf('\n', hsn); if (nl >= 0) rawAddr = raw.slice(nl + 1); }
+  let hay = compactTh(rawAddr.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' '));
   for (const w of strip) hay = hay.split(w).join(' ');
   let exact = rows.filter(r => r.dn.length >= 2 && hay.includes(r.dn));
   exact = exact.filter(r => !exact.some(o => o !== r && o.dn !== r.dn && o.dn.includes(r.dn))); // ชื่อสั้นที่เป็นส่วนของชื่อยาว
+  // ต้องเป็นคำทั้งคำ (หรือ บ้าน+ชื่อ) ไม่ใช่ส่วนหนึ่งของคำอื่น เช่น หมู่บ้าน "บ้านนากะชะ" · พิมพ์ผิด "บางปูกหม่" (= บางปูใหม่)
+  const pieces = splitAddrWords(rawAddr).flatMap(t => strip.reduce((x, w) => x.split(w).join(' '), t).split(' ')).filter(Boolean);
+  exact = exact.filter(r => pieces.some(t => wordIsTambon(t, r)));
   const uniq = Array.from(new Map(exact.map(r => [r.d + '|' + r.a, r])).values());
   if (uniq.length === 1) return uniq[0];
   if (uniq.length > 1) return null;
   // 3) หาคำที่สะกดสระต่างจากชื่อตำบล (โครงพยัญชนะตรงกัน ยาวพอ) · ไม่นับคำที่เป็นชื่ออำเภอ/จังหวัด
   const stripSk = new Set(strip.map(w => skel(w)));
-  const words = raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.|ถ\.)/g, ' ').split(/[\s,()\/]+/).map(compactTh).filter(w => w && !/\d/.test(w)).map(skel).filter(w => !stripSk.has(w));
-  return one(rows.filter(r => { const rs = skel(r.dn); return rs.length >= 5 && r.dn !== r.an && words.includes(rs); }));
+  const fullWords = raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.|ถ\.)/g, ' ').split(/[\s,()\/]+/).map(compactTh).filter(w => w && !/\d/.test(w)).filter(w => !stripSk.has(skel(w)));
+  // คำที่ใกล้ชื่อตำบลอื่นมากกว่า = พิมพ์ชื่อนั้นผิด (เช่น "ทับกฤชใ้" = ทับกฤชใต้ ไม่ใช่ ทับกฤช)
+  const bySkel = one(rows.filter(r => {
+    const rs = skel(r.dn);
+    if (rs.length < 5 || r.dn === r.an) return false;
+    return fullWords.some(w => skel(w) === rs && !rows.some(o => o.dn !== r.dn && lev(w, o.dn) < lev(w, r.dn)));
+  }));
+  if (bySkel) return bySkel;
+  // 4) พิมพ์ผิด 1 ตัว (ตัวเกิน/ขาด/ผิด/สลับ เช่น ท่าวาสุกกรี = ท่าวาสุกรี) และไม่ได้เขียน ต./แขวง (ไม่นับวรรณยุกต์)
+  //    ดูเฉพาะคำหลังบ้านเลขที่ ที่ไม่ใช่ชื่อถนน/ซอย/หมู่บ้าน/สถานที่/อำเภอ/จังหวัด
+  //    และต้องใกล้ชื่อตำบลเดียวเท่านั้น (ตำบลอื่นของรหัส ปณ. นี้ต้องต่างกันเกิน 2 ตัว) · ไม่ชัวร์ = ให้แอดมินเลือกเอง
+  return typoTambonFromText(raw, rows, strip, lev);
+}
+const PLACE_ONLY_RE = new RegExp('^' + PLACE_PREFIX_SRC + '$');
+let thaiNameNoTone = null; // ชื่อตำบล/อำเภอทั้งประเทศ (ไม่มีวรรณยุกต์)
+function typoTambonFromText(raw, rows, strip, lev) {
+  const firstDigit = houseNoStart(raw);
+  if (firstDigit < 0) return null;
+  const noTone = (x) => String(x || '').replace(/[\u0E47-\u0E4E]/g, '');
+  if (!thaiNameNoTone || thaiNameNoTone.db !== thaiAddrDb) {
+    thaiNameNoTone = new Set(thaiAddrDb.flatMap(r => [noTone(r.dn), noTone(r.an)]));
+    thaiNameNoTone.db = thaiAddrDb;
+  }
+  const stripT = strip.map(noTone);
+  const uniq = Array.from(new Map(rows.filter(r => r.dn !== r.an).map(r => [r.d + '|' + r.a, r])).values());
+  const found = new Map();
+  const re = /[^\s,()\/]+/g;
+  let m, prev = '', prevEnd = 0;
+  while ((m = re.exec(raw))) {
+    const tok = m[0], p = prev, sep = raw.slice(prevEnd, m.index);
+    prev = tok; prevEnd = m.index + tok.length;
+    if (m.index <= firstDigit) continue; // ชื่อผู้รับ/คำก่อนบ้านเลขที่
+    if (/^(ถ\.|ถนน|ซ\.|ซอย|หมู่บ้าน|ม\.บ\.|มบ\.|อำเภอ|เขต|จังหวัด|อ\.|จ\.)/.test(tok) || PLACE_WORD_RE.test(tok)) continue;
+    if (!/[,\n]/.test(sep) && (/^(ถ\.?|ถนน|ซ\.?|ซอย|หมู่บ้าน|ม\.บ\.|มบ\.)$/.test(p) || PLACE_ONLY_RE.test(p))) continue; // "ถ. xxx" / "วัด xxx"
+    const w = noTone(compactTh(tok));
+    if (w.length < 5 || /\d/.test(w)) continue;
+    if (stripT.some(n => lev(w, n) <= 1)) continue; // ชื่ออำเภอ/จังหวัด (อาจพิมพ์ผิด)
+    if (thaiNameNoTone.has(w) && !uniq.some(r => noTone(r.dn) === w)) continue; // เป็นชื่อสถานที่จริงที่อื่น (เช่น ชื่อหมู่บ้าน) ไม่ใช่พิมพ์ผิด
+    let hit = null, close = 0;
+    for (const r of uniq) {
+      const dt = noTone(r.dn);
+      if (Math.abs(dt.length - w.length) > 2) continue;
+      const dist = lev(w, dt);
+      if (dist <= 2) close++;
+      if (dist <= 1 && dt.length >= 5) hit = r;
+    }
+    if (hit && close === 1) found.set(hit.d + '|' + hit.a, hit);
+  }
+  return found.size === 1 ? Array.from(found.values())[0] : null;
+}
+
+// รหัส ปณ. ที่ครอบหลายอำเภอ: อำเภอของตำบลที่เดาได้ ต้องไม่ขัดกับอำเภอที่ลูกค้าพิมพ์
+// (เช่น "บ้านค่าย แกลง ระยอง 21110" -> ไม่เลือก ต.บ้านค่าย อ.บ้านค่าย เพราะลูกค้าเขียน อ.แกลง)
+function amphoeAgrees(text, loc) {
+  const rows = thaiAddrByZip.get(String(loc.z)) || [];
+  const amps = Array.from(new Set(rows.map(r => r.an)));
+  if (amps.length < 2) return true;
+  const raw = applyProvinceAliases(String(text || '').replace(PHONE_RE_G, ' '));
+  const hs = houseNoStart(raw);
+  let t = (hs > 0 ? raw.slice(hs) : raw).replace(/(ถ\.|ถนน|ซ\.|ซอย)\s*[^\s,]+/g, ' '); // ชื่อถนน/ซอย ไม่ใช่อำเภอ
+  t = compactTh(t.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' ')).split(compactTh(loc.d)).join('|'); // ไม่นับชื่อตำบลเอง
+  const an = compactTh(loc.a);
+  if (t.includes(an) || (an.startsWith('เมือง') && t.includes('เมือง'))) return true;
+  return !amps.some(a => a !== an && t.includes(a));
 }
 
 // 🤖 ตำบล/อำเภอไม่ตรงกับรหัส ปณ. หรือระบบเดาไว้ (★) -> เลือกตัว ★ ให้อัตโนมัติ (แอดมินยังเปลี่ยนในช่องเลือกได้)
@@ -3113,8 +3258,10 @@ function autoPickLocation(item) {
   }
   if (!chk.altZip && chk.zip) {
     // ตรวจจากข้อความที่ลูกค้าพิมพ์จริง: เจอชื่อตำบลของรหัส ปณ. นี้ "ชื่อเดียว" = มั่นใจ -> เลือกตัวนั้น (แม้ ★ ที่ระบบเดาจะเป็นอีกตัว)
-    const sure = sureTambonFromText(item.raw || item.address, chk.zip);
-    if (sure) pick = { d: sure.d, a: sure.a, p: sure.p, z: sure.z };
+    // รหัส ปณ. ต้องมาจากข้อความลูกค้า (ไม่ใช่รหัสที่ระบบเดาให้) จึงเดาตำบลจากรหัสนี้ได้
+    const src = String(item.raw || item.address);
+    const sure = new RegExp('(?<!\\d)' + chk.zip + '(?!\\d)').test(src) ? sureTambonFromText(src, chk.zip) : null;
+    if (sure && amphoeAgrees(src, sure)) pick = { d: sure.d, a: sure.a, p: sure.p, z: sure.z };
   }
   if (!pick) return false;
   const loc = (thaiAddrByZip.get(String(pick.z)) || []).find(r => r.d === pick.d && r.a === pick.a && r.p === pick.p);
