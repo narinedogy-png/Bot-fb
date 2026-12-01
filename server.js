@@ -2819,6 +2819,11 @@ function tidyStreet(t) {
 }
 
 // หาตำแหน่งที่ส่วน ตำบล/อำเภอ/จังหวัด เริ่มต้น เพื่อตัดเอาเฉพาะบ้านเลขที่/หมู่/ซอย/ถนน ที่อยู่ข้างหน้า
+// 🏥 ชื่อสถานที่ที่มีชื่อตำบล/อำเภออยู่ในชื่อ (เช่น รพ.องครักษ์ · โรงเรียนบ้านนา · วัดบางพลีใหญ่) = ส่วนหนึ่งของที่อยู่ ต้องเก็บไว้
+const PLACE_PREFIX_SRC = '(?:รพ\\.?สต\\.|รพ\\.|โรงพยาบาล|รร\\.|โรงเรียน|วิทยาลัย|มหาวิทยาลัย|วัด|สภ\\.|สน\\.|สถานีตำรวจ|อบต\\.|อบจ\\.|เทศบาล|ทต\\.|ทม\\.|ที่ว่าการ|สำนักงาน|สนง\\.|ไปรษณีย์|ปณ\\.|ตลาด|ร้าน|บริษัท|บจก\\.|หจก\\.|ห้าง|ธนาคาร|ธ\\.|ศาล|ค่าย|แฟลต|คอนโด|อาคาร|หอพัก|โรงงาน|นิคม|สหกรณ์|ศูนย์)';
+const PLACE_BEFORE_RE = new RegExp(PLACE_PREFIX_SRC + '\\s*$');
+const PLACE_WORD_RE = new RegExp('^' + PLACE_PREFIX_SRC);
+
 function findLocationStart(raw, best) {
   let idx = raw.length;
   // ชื่อสถานที่ก่อนบ้านเลขที่ (เช่น "การไฟฟ้าส่วนภูมิภาคอำเภอเกาะจันทร์ 99/99") ไม่ใช่ส่วนตำบล/อำเภอ
@@ -2827,6 +2832,7 @@ function findLocationStart(raw, best) {
     if (firstDigit >= 0 && i < firstDigit) return;
     const before = raw.slice(Math.max(0, i - 8), i);
     if (/(ถ\.|ถนน|ซ\.|ซอย|หมู่บ้าน|ม\.บ\.|มบ\.)\s*$/.test(before)) return; // ชื่อถนน/ซอย/หมู่บ้าน ที่ซ้ำกับชื่อตำบล
+    if (PLACE_BEFORE_RE.test(raw.slice(Math.max(0, i - 14), i))) return; // ชื่อสถานที่ เช่น รพ.องครักษ์
     if (i < idx) idx = i;
   };
   const names = [best.d, best.a, best.p, best.a.replace(/^เมือง/, '')].filter(n => n && n.length >= 2);
@@ -2837,7 +2843,7 @@ function findLocationStart(raw, best) {
   // คำที่สะกดคล้ายชื่อตำบล/อำเภอ/จังหวัด (พิมพ์ผิด เช่น พัทุลง)
   const wr = /[^\s,]+/g;
   while ((m = wr.exec(raw))) {
-    if (/^(ถ\.|ถนน|ซ\.|ซอย|หมู่บ้าน|ม\.บ\.|มบ\.)/.test(m[0])) continue;
+    if (/^(ถ\.|ถนน|ซ\.|ซอย|หมู่บ้าน|ม\.บ\.|มบ\.)/.test(m[0]) || PLACE_WORD_RE.test(m[0])) continue;
     const w = compactTh(m[0].replace(/^(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/, ''));
     if (w.length < 3 || /\d/.test(w)) continue;
     if ([best.dn, best.an, best.pn].some(n => similarity(w, n) >= 0.6)) consider(m.index);
@@ -2851,6 +2857,7 @@ function stripLocationWords(text, best) {
     const t = w.trim();
     if (!t || /\d/.test(t)) return true;
     if (/^(ถ\.|ถนน|ซ\.|ซอย|หมู่บ้าน|ม\.บ\.|มบ\.)/.test(t)) return true; // ชื่อถนน/ซอย/หมู่บ้าน เก็บไว้
+    if (PLACE_WORD_RE.test(t)) return true; // ชื่อสถานที่ เช่น รพ.องครักษ์ เก็บไว้
     const c = compactTh(t.replace(/^(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/, ''));
     if (!c) return false;
     if (c === 'เมือง' && best.an.startsWith('เมือง')) return false;
