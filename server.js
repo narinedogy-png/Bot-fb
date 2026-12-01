@@ -2966,7 +2966,7 @@ function checkAddressAgainstZip(address, postcode) {
       }
       if (score < bestScore || (score === bestScore && best >= 0 && r.dn.length > rows[best].dn.length)) { best = i; bestScore = score; }
     });
-    if (best >= 0) return { status: 'check', zip, matchIndex: best, options, fuzzy: true };
+    if (best >= 0) return { status: 'check', zip, matchIndex: best, options, fuzzy: true, fuzzyScore: bestScore, cityOk: !!mc || hay.includes(rows[best].an) };
   }
   if (idx < 0) {
     // ไม่ตรงกับรหัสไปรษณีย์นี้: อาจเป็นรหัสไปรษณีย์เก่า (เช่น ต.บางเสาธง เปลี่ยนจาก 10540 เป็น 10570)
@@ -2977,10 +2977,34 @@ function checkAddressAgainstZip(address, postcode) {
       (md ? md === r.dn : countOcc(hay, r.dn) >= (r.dn === r.an ? 2 : 1)));
     alts.sort((x, y) => (hay.includes(y.an) ? 1 : 0) - (hay.includes(x.an) ? 1 : 0));
     if (alts.length && alts.length <= 5) {
-      return { status: 'check', zip, matchIndex: -1, altZip: true, options: alts.map(r => ({ d: r.d, a: r.a, p: r.p, z: r.z, alt: true })).concat(options) };
+      return { status: 'check', zip, matchIndex: -1, altZip: true, altCityOk: alts.length === 1 && hay.includes(alts[0].an), options: alts.map(r => ({ d: r.d, a: r.a, p: r.p, z: r.z, alt: true })).concat(options) };
     }
   }
   return { status: idx >= 0 ? 'ok' : 'check', zip, matchIndex: idx, options };
+}
+
+// 🔍 หาตำบลจากข้อความลูกค้าแบบมั่นใจ: ตัดชื่ออำเภอ/จังหวัดออกก่อน (กันกรณีชื่อตำบลซ้ำกับชื่อจังหวัด เช่น ต.นครนายก)
+// เจอชื่อตำบลของรหัส ปณ. นี้ตรงตัว 1 ชื่อ = มั่นใจ · ไม่เจอ = ดูชื่อหลัง ต./ตำบล ที่พิมพ์ผิดไม่เกิน 1 ตัว (ต้องมีตัวเดียว)
+function sureTambonFromText(text, zip) {
+  const rows = thaiAddrByZip.get(String(zip || '')) || [];
+  if (!rows.length) return null;
+  const raw = applyProvinceAliases(String(text || '').replace(PHONE_RE_G, ' '));
+  let hay = compactTh(raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' '));
+  const strip = Array.from(new Set(rows.flatMap(r => [r.an, r.pn, r.an.replace(/^เมือง/, '')]).filter(x => x && x.length >= 2))).sort((a, b) => b.length - a.length);
+  // ตัดชื่ออำเภอ/จังหวัด แต่ถ้าลูกค้าเขียน ต.<ชื่อ> ไว้ชัด ๆ ให้เก็บชื่อนั้นไว้
+  const marked = parseThaiAddress(raw, zip);
+  const md = compactTh(String(marked.district || '').replace(/^(ตำบล|แขวง|ต\.?)/, ''));
+  for (const w of strip) hay = hay.split(w).join(' ');
+  if (md) hay += ' ' + md;
+  let exact = rows.filter(r => r.dn.length >= 2 && hay.includes(r.dn));
+  exact = exact.filter(r => !exact.some(o => o !== r && o.dn !== r.dn && o.dn.includes(r.dn))); // ชื่อสั้นที่เป็นส่วนของชื่อยาว
+  const uniq = Array.from(new Map(exact.map(r => [r.d + '|' + r.a, r])).values());
+  if (uniq.length === 1) return uniq[0];
+  if (uniq.length > 1) return null;
+  if (md.length < 3) return null;
+  const lev = (a, b) => { const m = a.length, n = b.length; let p = Array.from({ length: n + 1 }, (_, j) => j); for (let i = 1; i <= m; i++) { const c = [i]; for (let j = 1; j <= n; j++) c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = c; } return p[n]; };
+  const near = Array.from(new Map(rows.filter(r => lev(md, r.dn) <= 1).map(r => [r.d + '|' + r.a, r])).values());
+  return near.length === 1 ? near[0] : null;
 }
 
 // 🤖 ตำบล/อำเภอไม่ตรงกับรหัส ปณ. หรือระบบเดาไว้ (★) -> เลือกตัว ★ ให้อัตโนมัติ (แอดมินยังเปลี่ยนในช่องเลือกได้)
@@ -2988,9 +3012,19 @@ function autoPickLocation(item) {
   if (!thaiAddrDb || !item || !item.address) return false;
   const chk = checkAddressAgainstZip(item.address, item.postcode);
   if (!(chk.status === 'check' || (chk.status === 'ok' && item.addrGuess))) return false;
+  // เลือกให้เฉพาะตัวที่มั่นใจ (เดาถูกแน่) · ไม่มั่นใจ = ปล่อยให้แอดมินเลือกเองเหมือนเดิม
   let pick = null;
-  if (chk.altZip) { const alts = chk.options.filter(o => o.alt); if (alts.length === 1) pick = alts[0]; }
-  else if (chk.matchIndex >= 0) pick = chk.options[chk.matchIndex];
+  if (chk.altZip) {
+    // ลูกค้าพิมพ์รหัส ปณ. ผิด: มีตำบลชื่อนี้ที่เดียวในจังหวัด และชื่ออำเภอตรงกับที่ลูกค้าพิมพ์
+    const alts = chk.options.filter(o => o.alt);
+    if (alts.length === 1 && chk.altCityOk) pick = alts[0];
+  } else if (chk.matchIndex >= 0) {
+  }
+  if (!chk.altZip && chk.zip) {
+    // ตรวจจากข้อความที่ลูกค้าพิมพ์จริง: เจอชื่อตำบลของรหัส ปณ. นี้ "ชื่อเดียว" = มั่นใจ -> เลือกตัวนั้น (แม้ ★ ที่ระบบเดาจะเป็นอีกตัว)
+    const sure = sureTambonFromText(item.raw || item.address, chk.zip);
+    if (sure) pick = { d: sure.d, a: sure.a, p: sure.p, z: sure.z };
+  }
   if (!pick) return false;
   const loc = (thaiAddrByZip.get(String(pick.z)) || []).find(r => r.d === pick.d && r.a === pick.a && r.p === pick.p);
   if (!loc) return false;
