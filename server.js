@@ -6686,6 +6686,7 @@ app.get('/', (req, res) => {
                     + '<td class="py-2 pr-2 text-right text-emerald-600 font-semibold whitespace-nowrap">' + (b.slipTotal ? fmtMoney(b.slipTotal) : '-') + '</td>'
                     + '<td class="py-2 pr-2 min-w-[8rem]"><input type="text" class="bf-name ' + inp + '" value="' + escapeHtml(b.recipientName || '') + '"></td>'
                     + '<td class="py-2 pr-2 min-w-[16rem]"><textarea rows="2" class="bf-addr ' + inp + '">' + escapeHtml(b.address || '') + '</textarea>'
+                    + (b.addrFromImage ? '<div class="mt-1 px-2 py-1 rounded-md bg-sky-50 border border-sky-300 text-[11px] font-semibold text-sky-800">🖼️ อ่านที่อยู่จากรูป โปรดตรวจสอบอีกที</div>' : '')
                     + renderLocationPicker(b)
                     + (b.raw ? '<details class="text-[10px] text-slate-400 mt-1"><summary class="cursor-pointer">ข้อความต้นฉบับ</summary><div class="whitespace-pre-wrap">' + escapeHtml(b.raw) + '</div></details>' : '')
                     + '</td>'
@@ -9603,7 +9604,7 @@ app.post('/api/live/buyers/update', checkAuth, (req, res) => {
   const b = req.body || {};
   const item = s.buyers.get(String(b.userId));
   if (!item) return res.json({ success: false, error: 'ไม่พบลูกค้าคนนี้' });
-  if ((typeof b.address === 'string' && b.address.slice(0, 1000) !== item.address) || (typeof b.postcode === 'string' && b.postcode.slice(0, 1000) !== item.postcode)) delete item.autoLoc;
+  if ((typeof b.address === 'string' && b.address.slice(0, 1000) !== item.address) || (typeof b.postcode === 'string' && b.postcode.slice(0, 1000) !== item.postcode)) { delete item.autoLoc; delete item.addrFromImage; }
   ['recipientName', 'address', 'phone', 'postcode'].forEach(k => {
     if (typeof b[k] === 'string') item[k] = b[k].slice(0, 1000);
   });
