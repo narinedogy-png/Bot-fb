@@ -2983,6 +2983,25 @@ function checkAddressAgainstZip(address, postcode) {
   return { status: idx >= 0 ? 'ok' : 'check', zip, matchIndex: idx, options };
 }
 
+// 🤖 ตำบล/อำเภอไม่ตรงกับรหัส ปณ. หรือระบบเดาไว้ (★) -> เลือกตัว ★ ให้อัตโนมัติ (แอดมินยังเปลี่ยนในช่องเลือกได้)
+function autoPickLocation(item) {
+  if (!thaiAddrDb || !item || !item.address) return false;
+  const chk = checkAddressAgainstZip(item.address, item.postcode);
+  if (!(chk.status === 'check' || (chk.status === 'ok' && item.addrGuess))) return false;
+  let pick = null;
+  if (chk.altZip) { const alts = chk.options.filter(o => o.alt); if (alts.length === 1) pick = alts[0]; }
+  else if (chk.matchIndex >= 0) pick = chk.options[chk.matchIndex];
+  if (!pick) return false;
+  const loc = (thaiAddrByZip.get(String(pick.z)) || []).find(r => r.d === pick.d && r.a === pick.a && r.p === pick.p);
+  if (!loc) return false;
+  const prevZip = String(item.postcode || chk.zip || '');
+  item.address = rebuildAddressWithLocation(item.address, loc);
+  item.postcode = loc.z;
+  item.addrGuess = false;
+  item.autoLoc = { d: loc.d, a: loc.a, p: loc.p, z: loc.z, prevZip: prevZip !== loc.z ? prevZip : '' };
+  return true;
+}
+
 // เปลี่ยน ตำบล/อำเภอ/จังหวัด ของที่อยู่เป็นค่าที่เลือก (เก็บบ้านเลขที่/หมู่/ซอย/ถนนไว้)
 function rebuildAddressWithLocation(address, loc) {
   const best = { d: loc.d, a: loc.a, p: loc.p, dn: compactTh(loc.d), an: compactTh(loc.a), pn: compactTh(loc.p) };
@@ -6860,8 +6879,10 @@ app.get('/', (req, res) => {
             const opts = b.addrOptions || [];
             if(!opts.length) return '';
             const needCheck = b.addrCheck === 'check' || b.addrGuess;
+            const auto = !needCheck && b.autoLoc && b.addrMatch >= 0; // 🤖 ระบบเลือกตัว ★ ให้แล้ว
             const sel = needCheck && b.addrMatch >= 0 ? -1 : b.addrMatch; // ตัวที่เดา (★) ให้แอดมินเลือกยืนยันเอง
-            let html = '<div class="mt-1 rounded-md ' + (needCheck ? 'bg-amber-50 border border-amber-300 p-1.5' : '') + '">';
+            let html = '<div class="mt-1 rounded-md ' + (needCheck ? 'bg-amber-50 border border-amber-300 p-1.5' : auto ? 'bg-emerald-50 border border-emerald-300 p-1.5' : '') + '">';
+            if (auto) html += '<div class="text-[11px] font-semibold text-emerald-700 mb-1">🤖 ระบบเลือกตำบล/อำเภอที่ใกล้เคียงที่สุด (★) ให้แล้ว' + (b.autoLoc.prevZip ? ' · เปลี่ยนรหัส ปณ. ' + escapeHtml(b.autoLoc.prevZip) + ' → ' + escapeHtml(b.autoLoc.z) : '') + ' · ไม่ถูกเลือกใหม่ได้</div>';
             if(needCheck && b.addrAltZip) {
                 const a0 = opts[0];
                 html += '<div class="text-[11px] font-semibold text-amber-700 mb-1">⚠️ ต.' + escapeHtml(a0.d) + ' อ.' + escapeHtml(a0.a) + ' ใช้รหัสไปรษณีย์ ' + escapeHtml(a0.z) + ' (ลูกค้าพิมพ์ ' + escapeHtml(b.addrZip) + ' อาจเป็นรหัสเก่า) เลือกด้านล่างเพื่อแก้ให้</div>';
@@ -6870,12 +6891,12 @@ app.get('/', (req, res) => {
                     ? 'ตำบล/อำเภอไม่ตรงกับรหัสไปรษณีย์ ' + escapeHtml(b.addrZip) + ' กรุณาเลือกที่ถูกต้อง'
                     : 'ระบบเดาตำบล/อำเภอให้ (ลูกค้าพิมพ์ไม่ชัด) กรุณาเลือกยืนยัน') + '</div>';
             }
-            html += '<select class="bf-loc w-full p-1 text-[11px] border rounded-md ' + (needCheck ? 'border-amber-400 bg-white text-amber-900' : 'border-slate-200 bg-slate-50 text-slate-600') + '">';
+            html += '<select class="bf-loc w-full p-1 text-[11px] border rounded-md ' + (needCheck ? 'border-amber-400 bg-white text-amber-900' : auto ? 'border-emerald-400 bg-white text-emerald-900' : 'border-slate-200 bg-slate-50 text-slate-600') + '">';
             html += '<option value="">' + (needCheck ? '-- เลือก ตำบล › อำเภอ (รหัส ปณ. ' + escapeHtml(b.addrZip) + ') --' : '') + '</option>';
             opts.forEach(function(o, i) {
                 const isBkk = o.p.indexOf('กรุงเทพ') >= 0;
                 const label = (isBkk ? 'แขวง' : 'ต.') + o.d + ' › ' + (isBkk ? 'เขต' : 'อ.') + o.a + ' › ' + o.p + ' ' + o.z;
-                const mark = o.alt ? '★ ' : ((i === b.addrMatch && !needCheck) ? '✓ ' : (i === b.addrMatch ? '★ ' : ''));
+                const mark = o.alt ? '★ ' : ((i === b.addrMatch && !needCheck && !auto) ? '✓ ' : (i === b.addrMatch ? '★ ' : ''));
                 // ★ = ตัวที่ระบบเดาว่าใกล้เคียงที่สุด -> ไฮไลต์สีเขียวให้เห็นชัด
                 const star = mark === '★ ';
                 html += '<option value="' + i + '"' + (i === sel ? ' selected' : '') + (star ? ' style="background-color:#dcfce7;color:#166534;font-weight:700"' : '') + '>' + escapeHtml(mark + label) + '</option>';
@@ -9070,6 +9091,8 @@ async function runBuyersJob(pageData, s, matched) {
             item.addrGuess = !!fixed.guess;
             if (fixed.source !== 'marker') item.note = 'ระบบจัดรูปแบบที่อยู่ให้แล้ว';
           }
+          delete item.autoLoc;
+          autoPickLocation(item);
           if (!item.recipientName) item.recipientName = item.fbName;
           item.status = 'found';
           job.found++;
@@ -9419,6 +9442,7 @@ app.post('/api/live/buyers/update', checkAuth, (req, res) => {
   const b = req.body || {};
   const item = s.buyers.get(String(b.userId));
   if (!item) return res.json({ success: false, error: 'ไม่พบลูกค้าคนนี้' });
+  if ((typeof b.address === 'string' && b.address.slice(0, 1000) !== item.address) || (typeof b.postcode === 'string' && b.postcode.slice(0, 1000) !== item.postcode)) delete item.autoLoc;
   ['recipientName', 'address', 'phone', 'postcode'].forEach(k => {
     if (typeof b[k] === 'string') item[k] = b[k].slice(0, 1000);
   });
@@ -9443,6 +9467,7 @@ app.post('/api/live/buyers/set-location', checkAuth, async (req, res) => {
   item.address = rebuildAddressWithLocation(item.address, loc);
   item.postcode = loc.z;
   item.addrGuess = false;
+  delete item.autoLoc; // แอดมินเลือกเอง
   item.status = 'manual';
   if (item.shipStatus === 'error') item.shipNote = '';
   res.json({ success: true, address: item.address });
@@ -9480,6 +9505,8 @@ app.post('/api/live/buyers/split-address', checkAuth, async (req, res) => {
   if (sm && sm.ok && sm.formatted) { address = sm.formatted; postcode = sm.postal_code || postcode; guess = !!sm.guess; }
   Object.assign(item, { recipientName: recipientName.slice(0, 200), address: address.slice(0, 1000), postcode: String(postcode || '').slice(0, 10), phone: String(phone || '').slice(0, 30) });
   item.addrGuess = guess;
+  delete item.autoLoc;
+  if (autoPickLocation(item)) guess = false;
   item.status = 'manual';
   if (item.shipStatus === 'error') item.shipNote = '';
   const chk = thaiAddrDb ? checkAddressAgainstZip(item.address, item.postcode) : { status: 'nodb' };
@@ -9507,6 +9534,8 @@ app.post('/api/live/buyers/fix-address', checkAuth, async (req, res) => {
       item.address = r.formatted;
       item.postcode = r.postal_code;
       item.addrGuess = !!r.guess;
+      delete item.autoLoc;
+      autoPickLocation(item);
       fixed++;
     } else {
       item.note = 'จัดรูปแบบที่อยู่ไม่ได้ ตรวจชื่อตำบล/อำเภอ/จังหวัด';
