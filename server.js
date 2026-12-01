@@ -2177,6 +2177,12 @@ function parseAddressBlock(texts, nameHint) {
     if (mix && mix[1].trim().split(/\s+/).length >= 2) recipientName = mix[1].replace(/\s+/g, ' ').trim();
   }
 
+  // ลูกค้าพิมพ์ชื่อซ้ำหลายบรรทัด (เช่น ชื่อ 2 รอบ) -> ตัดบรรทัดชื่อที่ซ้ำออกจากที่อยู่
+  if (recipientName) {
+    const bare = (t) => normName(String(t || '').replace(NAME_TITLE_PREFIX_RE, ''));
+    const nk = bare(recipientName);
+    if (nk) lines = lines.filter(l => /\d/.test(l) || bare(cleanName(l)) !== nk);
+  }
   return { recipientName, address: lines.filter(Boolean).join(' '), phone, postcode, raw: full.slice(0, 1500) };
 }
 
@@ -3052,22 +3058,37 @@ function sureTambonFromText(text, zip) {
   const rows = thaiAddrByZip.get(String(zip || '')) || [];
   if (!rows.length) return null;
   const raw = applyProvinceAliases(String(text || '').replace(PHONE_RE_G, ' '));
-  let hay = compactTh(raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' '));
+  const lev = (a, b) => { const m = a.length, n = b.length; let p = Array.from({ length: n + 1 }, (_, j) => j); for (let i = 1; i <= m; i++) { const c = [i]; for (let j = 1; j <= n; j++) c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = c; } return p[n]; };
+  // โครงพยัญชนะ (ตัดสระ/วรรณยุกต์ออก): สะกดต่างกันแต่เป็นชื่อเดียวกัน เช่น นครชัยศรี = นครไชยศรี
+  const skel = (x) => String(x || '').replace(/[ะ-ฺเ-๎]/g, '');
+  const one = (list) => { const u = Array.from(new Map(list.map(r => [r.d + '|' + r.a, r])).values()); return u.length === 1 ? u[0] : null; };
   const strip = Array.from(new Set(rows.flatMap(r => [r.an, r.pn, r.an.replace(/^เมือง/, '')]).filter(x => x && x.length >= 2))).sort((a, b) => b.length - a.length);
-  // ตัดชื่ออำเภอ/จังหวัด แต่ถ้าลูกค้าเขียน ต.<ชื่อ> ไว้ชัด ๆ ให้เก็บชื่อนั้นไว้
+
+  // 1) ลูกค้าเขียน ต./แขวง ไว้ -> เชื่อชื่อที่เขียนเป็นหลัก (ไม่เดาจากคำอื่นในที่อยู่)
   const marked = parseThaiAddress(raw, zip);
   const md = compactTh(String(marked.district || '').replace(/^(ตำบล|แขวง|ต\.?)/, ''));
+  if (md.length >= 2) {
+    const ex = one(rows.filter(r => r.dn === md));
+    if (ex) return ex;
+    if (md.length < 3) return null;
+    // พิมพ์ผิด 1 ตัว · สะกดสระ/วรรณยุกต์ต่าง · ไม่ได้พิมพ์คำว่า "ถนน" หน้าชื่อแขวง (เช่น แขวงนครไชยศรี = แขวงถนนนครไชยศรี)
+    const ms = skel(md);
+    return one(rows.filter(r => lev(md, r.dn) <= 1
+      || (ms.length >= 4 && (ms === skel(r.dn) || (/^ถนน/.test(r.dn) && !/^ถนน/.test(md) && ms === skel(r.dn.replace(/^ถนน/, '')))))));
+  }
+
+  // 2) ไม่ได้เขียน ต./แขวง: ตัดชื่ออำเภอ/จังหวัดออก (กันตำบลชื่อซ้ำกับจังหวัด เช่น ต.นครนายก) แล้วหาชื่อตำบลที่เหลือ ต้องเจอชื่อเดียว
+  let hay = compactTh(raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' '));
   for (const w of strip) hay = hay.split(w).join(' ');
-  if (md) hay += ' ' + md;
   let exact = rows.filter(r => r.dn.length >= 2 && hay.includes(r.dn));
   exact = exact.filter(r => !exact.some(o => o !== r && o.dn !== r.dn && o.dn.includes(r.dn))); // ชื่อสั้นที่เป็นส่วนของชื่อยาว
   const uniq = Array.from(new Map(exact.map(r => [r.d + '|' + r.a, r])).values());
   if (uniq.length === 1) return uniq[0];
   if (uniq.length > 1) return null;
-  if (md.length < 3) return null;
-  const lev = (a, b) => { const m = a.length, n = b.length; let p = Array.from({ length: n + 1 }, (_, j) => j); for (let i = 1; i <= m; i++) { const c = [i]; for (let j = 1; j <= n; j++) c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); p = c; } return p[n]; };
-  const near = Array.from(new Map(rows.filter(r => lev(md, r.dn) <= 1).map(r => [r.d + '|' + r.a, r])).values());
-  return near.length === 1 ? near[0] : null;
+  // 3) หาคำที่สะกดสระต่างจากชื่อตำบล (โครงพยัญชนะตรงกัน ยาวพอ) · ไม่นับคำที่เป็นชื่ออำเภอ/จังหวัด
+  const stripSk = new Set(strip.map(w => skel(w)));
+  const words = raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.|ถ\.)/g, ' ').split(/[\s,()\/]+/).map(compactTh).filter(w => w && !/\d/.test(w)).map(skel).filter(w => !stripSk.has(w));
+  return one(rows.filter(r => { const rs = skel(r.dn); return rs.length >= 5 && r.dn !== r.an && words.includes(rs); }));
 }
 
 // 🤖 ตำบล/อำเภอไม่ตรงกับรหัส ปณ. หรือระบบเดาไว้ (★) -> เลือกตัว ★ ให้อัตโนมัติ (แอดมินยังเปลี่ยนในช่องเลือกได้)
