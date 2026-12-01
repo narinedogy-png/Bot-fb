@@ -5133,8 +5133,13 @@ app.get('/', (req, res) => {
                     box.innerHTML = '<p class="text-xs text-slate-400">ยังไม่มี session กดเริ่ม session ใหม่ด้านบนได้เลย</p>';
                     return;
                 }
+                // 📄 แบ่งหน้า หน้าละ 5 session
+                const PER = 5;
+                const pages = Math.max(1, Math.ceil(data.sessions.length / PER));
+                window.liveListPage = Math.min(Math.max(1, window.liveListPage || 1), pages);
+                const pg = window.liveListPage;
                 let html = '';
-                data.sessions.forEach(function(s) {
+                data.sessions.slice((pg - 1) * PER, pg * PER).forEach(function(s) {
                     const active = s.status === 'active';
                     const badge = active
                         ? '<span class="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded-full font-semibold">● กำลังทำงาน</span>'
@@ -5147,8 +5152,24 @@ app.get('/', (req, res) => {
                         + '<div class="text-xs text-slate-600">คอมเมนต์ ' + s.stats.comments + ' · ตรงคำดัก ' + s.stats.matched + ' · ' + s.stats.uniqueCommenters + ' คน · สลิป ' + s.stats.slips + ' (' + fmtMoney(s.stats.slipTotal) + ' บาท)</div>'
                         + '</div>';
                 });
+                if (pages > 1) {
+                    const btn = function(n, label, dis, cur) {
+                        return '<button type="button" data-lpage="' + n + '"' + (dis ? ' disabled' : '') + ' class="min-w-[36px] h-9 px-3 rounded-lg text-sm font-semibold border '
+                            + (cur ? 'bg-blue-600 border-blue-600 text-white' : dis ? 'border-slate-200 text-slate-300 cursor-not-allowed' : 'border-slate-200 text-slate-600 hover:bg-slate-50') + '">' + label + '</button>';
+                    };
+                    // เลขหน้า: หน้าแรก · รอบ ๆ หน้าปัจจุบัน · หน้าสุดท้าย (หน้าเยอะใช้ … คั่น)
+                    const nums = [];
+                    for (let n = 1; n <= pages; n++) if (n === 1 || n === pages || Math.abs(n - pg) <= 1) nums.push(n);
+                    let bar = btn(pg - 1, '‹', pg === 1, false), last = 0;
+                    nums.forEach(function(n) { if (last && n - last > 1) bar += '<span class="px-1 text-slate-400">…</span>'; bar += btn(n, n, false, n === pg); last = n; });
+                    bar += btn(pg + 1, '›', pg === pages, false);
+                    html += '<div class="flex flex-wrap items-center justify-center gap-1.5 pt-3">' + bar
+                        + '<span class="w-full text-center text-xs text-slate-400 pt-1">หน้า ' + pg + ' / ' + pages + ' · ทั้งหมด ' + data.sessions.length + ' session</span></div>';
+                }
                 box.innerHTML = html;
                 box.onclick = function(e) {
+                    const pb = e.target.closest('[data-lpage]');
+                    if (pb) { if (!pb.disabled) { window.liveListPage = Number(pb.getAttribute('data-lpage')); loadLiveList(); } return; }
                     const el = e.target.closest('[data-sid]');
                     if(el) selectLiveSession(el.getAttribute('data-sid'));
                 };
@@ -5168,6 +5189,7 @@ app.get('/', (req, res) => {
             if(data.success) {
                 document.getElementById('live-new-name').value = '';
                 document.getElementById('live-new-video').value = '';
+                window.liveListPage = 1; // session ใหม่อยู่บนสุด -> กลับไปหน้า 1
                 await selectLiveSession(data.id);
                 if(data.endedNames && data.endedNames.length) liveEndedNotice('⏹️ จบ session เดิมให้อัตโนมัติแล้ว: ' + data.endedNames.join(', '));
             } else {
