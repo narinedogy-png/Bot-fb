@@ -6686,7 +6686,6 @@ app.get('/', (req, res) => {
                     + '<td class="py-2 pr-2 text-right text-emerald-600 font-semibold whitespace-nowrap">' + (b.slipTotal ? fmtMoney(b.slipTotal) : '-') + '</td>'
                     + '<td class="py-2 pr-2 min-w-[8rem]"><input type="text" class="bf-name ' + inp + '" value="' + escapeHtml(b.recipientName || '') + '"></td>'
                     + '<td class="py-2 pr-2 min-w-[16rem]"><textarea rows="2" class="bf-addr ' + inp + '">' + escapeHtml(b.address || '') + '</textarea>'
-                    + (b.addrFromImage ? '<div class="mt-1 px-2 py-1 rounded-md bg-sky-50 border border-sky-300 text-[11px] font-semibold text-sky-800">🖼️ อ่านที่อยู่จากรูป โปรดตรวจสอบอีกที</div>' : '')
                     + renderLocationPicker(b)
                     + (b.raw ? '<details class="text-[10px] text-slate-400 mt-1"><summary class="cursor-pointer">ข้อความต้นฉบับ</summary><div class="whitespace-pre-wrap">' + escapeHtml(b.raw) + '</div></details>' : '')
                     + '</td>'
@@ -6975,12 +6974,16 @@ app.get('/', (req, res) => {
                 return '<div class="mt-1 text-[11px] font-semibold text-rose-600">❌ ไม่มีรหัสไปรษณีย์ ' + escapeHtml(b.addrZip) + ' ในประเทศไทย ตรวจช่องรหัส ปณ.</div>';
             }
             const opts = b.addrOptions || [];
-            if(!opts.length) return '';
+            const imgNote = b.addrFromImage ? '<div class="text-[11px] font-semibold text-amber-700 mb-1">🖼️ อ่านที่อยู่จากรูป โปรดตรวจสอบอีกที</div>' : '';
+            if(!opts.length) return imgNote ? '<div class="mt-1 rounded-md bg-amber-50 border border-amber-300 p-1.5">' + imgNote + '</div>' : '';
             const needCheck = b.addrCheck === 'check' || b.addrGuess;
+            const imgOnly = !!imgNote && !needCheck; // ที่อยู่จากรูป -> กรอบสีเหลือง (แม้ตำบลจะถูกแล้ว)
             const auto = !needCheck && b.autoLoc && b.addrMatch >= 0; // 🤖 ระบบเลือกตัว ★ ให้แล้ว
             const sel = needCheck && b.addrMatch >= 0 ? -1 : b.addrMatch; // ตัวที่เดา (★) ให้แอดมินเลือกยืนยันเอง
-            let html = '<div class="mt-1 rounded-md ' + (needCheck ? 'bg-amber-50 border border-amber-300 p-1.5' : auto ? 'bg-emerald-50 border border-emerald-300 p-1.5' : '') + '">';
-            if (auto) html += '<div class="text-[11px] font-semibold text-emerald-700 mb-1">🤖 ระบบเลือกตำบล/อำเภอที่ใกล้เคียงที่สุด (★) ให้แล้ว' + (b.autoLoc.prevZip ? ' · เปลี่ยนรหัส ปณ. ' + escapeHtml(b.autoLoc.prevZip) + ' → ' + escapeHtml(b.autoLoc.z) : '') + ' · ไม่ถูกเลือกใหม่ได้</div>';
+            let html = '<div class="mt-1 rounded-md ' + (needCheck || imgOnly ? 'bg-amber-50 border border-amber-300 p-1.5' : auto ? 'bg-emerald-50 border border-emerald-300 p-1.5' : '') + '">';
+            html += imgNote;
+            if (auto && imgOnly) html += '<div class="text-[11px] text-amber-700 mb-1">🤖 ระบบเลือกตำบล/อำเภอที่ใกล้เคียงที่สุด (★) ให้แล้ว · ไม่ถูกเลือกใหม่ได้</div>';
+            if (auto && !imgOnly) html += '<div class="text-[11px] font-semibold text-emerald-700 mb-1">🤖 ระบบเลือกตำบล/อำเภอที่ใกล้เคียงที่สุด (★) ให้แล้ว' + (b.autoLoc.prevZip ? ' · เปลี่ยนรหัส ปณ. ' + escapeHtml(b.autoLoc.prevZip) + ' → ' + escapeHtml(b.autoLoc.z) : '') + ' · ไม่ถูกเลือกใหม่ได้</div>';
             if(needCheck && b.addrAltZip) {
                 const a0 = opts[0];
                 html += '<div class="text-[11px] font-semibold text-amber-700 mb-1">⚠️ ต.' + escapeHtml(a0.d) + ' อ.' + escapeHtml(a0.a) + ' ใช้รหัสไปรษณีย์ ' + escapeHtml(a0.z) + ' (ลูกค้าพิมพ์ ' + escapeHtml(b.addrZip) + ' อาจเป็นรหัสเก่า) เลือกด้านล่างเพื่อแก้ให้</div>';
@@ -6989,7 +6992,7 @@ app.get('/', (req, res) => {
                     ? 'ตำบล/อำเภอไม่ตรงกับรหัสไปรษณีย์ ' + escapeHtml(b.addrZip) + ' กรุณาเลือกที่ถูกต้อง'
                     : 'ระบบเดาตำบล/อำเภอให้ (ลูกค้าพิมพ์ไม่ชัด) กรุณาเลือกยืนยัน') + '</div>';
             }
-            html += '<select class="bf-loc w-full p-1 text-[11px] border rounded-md ' + (needCheck ? 'border-amber-400 bg-white text-amber-900' : auto ? 'border-emerald-400 bg-white text-emerald-900' : 'border-slate-200 bg-slate-50 text-slate-600') + '">';
+            html += '<select class="bf-loc w-full p-1 text-[11px] border rounded-md ' + (needCheck || imgOnly ? 'border-amber-400 bg-white text-amber-900' : auto ? 'border-emerald-400 bg-white text-emerald-900' : 'border-slate-200 bg-slate-50 text-slate-600') + '">';
             html += '<option value="">' + (needCheck ? '-- เลือก ตำบล › อำเภอ (รหัส ปณ. ' + escapeHtml(b.addrZip) + ') --' : '') + '</option>';
             opts.forEach(function(o, i) {
                 const isBkk = o.p.indexOf('กรุงเทพ') >= 0;
