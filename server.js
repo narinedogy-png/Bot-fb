@@ -858,7 +858,7 @@ const dbDec = (b64) => JSON.parse(zlib.gunzipSync(Buffer.from(b64, 'base64')).to
 const dbKeyPart = (x) => encodeURIComponent(String(x));
 
 // ข้อมูลชั่วคราวที่ไม่ต้องบันทึก (สร้างใหม่ได้เอง)
-const PAGE_TRANSIENT = new Set(['liveSessions', 'inboxLog', 'seenComments', 'labelGroups', 'labelIds', 'labelsLoaded', 'fbPause']);
+const PAGE_TRANSIENT = new Set(['liveSessions', 'inboxLog', 'seenComments', 'labelGroups', 'labelIds', 'labelsLoaded', 'fbPause', 'imgAddrBook']);
 
 // แบ่งข้อมูลเป็นส่วน ๆ: บัญชี / เพจ / แชท / ไลฟ์แต่ละ session -> บันทึกเฉพาะส่วนที่เปลี่ยน
 function buildDbParts(includeInbox) {
@@ -876,6 +876,8 @@ function buildDbParts(includeInbox) {
       core.liveIds = Object.keys(pd.liveSessions || {});
       parts.set('page:' + pk, core);
       for (const [sid, sess] of Object.entries(pd.liveSessions || {})) parts.set('live:' + pk + ':' + dbKeyPart(sid), sess);
+      // 💾 ที่อยู่ลูกค้าที่อ่านจากรูป (บันทึกเฉพาะตอนมีการเปลี่ยนแปลง)
+      parts.set('addrbook:' + pk, pd.imgAddrBook || {});
       if (includeInbox) {
         // แชทลูกค้า: เก็บ 30 ข้อความล่าสุด ของคนที่ทักมาใน 14 วัน (สูงสุด 8,000 คน)
         const inbox = [];
@@ -979,6 +981,8 @@ async function loadDb() {
       if (!(pd.lastInbound instanceof Map)) delete pd.lastInbound;
       const inbox = val('inbox:' + pk);
       pd.inboxLog = inbox instanceof Map ? inbox : new Map();
+      const book = val('addrbook:' + pk);
+      pd.imgAddrBook = book && typeof book === 'object' && !(book instanceof Map) ? book : {};
       if (pd.broadcastStatus && pd.broadcastStatus.isBroadcasting) {
         pd.broadcastStatus.isBroadcasting = false;
         pd.broadcastStatus.statusMessage = '⏹️ หยุด เพราะเซิร์ฟเวอร์รีสตาร์ท';
@@ -2348,11 +2352,71 @@ async function ocrAddressFromImages(pageData, customerMsgs, onMsg) {
       const text = String(out.text || '').replace(/\r/g, '');
       if (!text.trim() || /ไม่พบข้อความในรูป/.test(text)) continue;
       const info = extractAddressInfo([{ text, time: im.time }]);
-      if (info) return { info, text, tried };
+      if (info) return { info, text, tried, time: im.time || 0 };
     } catch (e) { lastErr = e.message; }
   }
   return imgs.length ? { info: null, tried, error: lastErr } : null;
 }
+
+// =====================================================================
+// 💾 สมุดที่อยู่จากรูป: ลูกค้าที่ส่งที่อยู่มาเป็น "รูปภาพ" -> บันทึกที่อยู่ที่อ่านได้ไว้ (ต่อเพจ ต่อลูกค้า)
+// เพราะ OCR อ่านแค่ 5 รูปล่าสุด ถ้าลูกค้าส่งรูปอื่นตามมา (สลิป/รูปสินค้า) รอบหน้าจะหาที่อยู่ไม่เจอ
+// กดดึงที่อยู่ครั้งต่อไป: อ่านเฉพาะรูปที่ส่งมาหลังรูปที่อยู่ (เผื่อลูกค้าส่งที่อยู่ใหม่) ไม่เจอ = ใช้ที่อยู่ที่บันทึกไว้
+// ลูกค้าที่ส่งที่อยู่เป็นตัวหนังสือ ดึงแบบเดิม ไม่บันทึก · แอดมินแก้ที่อยู่ในตาราง = บันทึกตามที่แก้
+// =====================================================================
+const IMG_ADDR_BOOK_MAX = 3000;
+function getImgAddrBook(pageData) {
+  if (!pageData.imgAddrBook || typeof pageData.imgAddrBook !== 'object') pageData.imgAddrBook = {};
+  return pageData.imgAddrBook;
+}
+function findImgAddr(pageData, psid, userId) {
+  const book = getImgAddrBook(pageData);
+  if (psid && book[psid]) return book[psid];
+  if (userId) for (const e of Object.values(book)) if (e && e.uid && String(e.uid) === String(userId)) return e;
+  return null;
+}
+function saveImgAddr(pageData, item, imgTime) {
+  const key = String(item.psid || item.userId || '');
+  if (!key || !String(item.address || '').trim()) return null;
+  const book = getImgAddrBook(pageData);
+  const old = book[key];
+  const now = Date.now();
+  // รูปใหม่เป็นที่อยู่เดิมที่แอดมินแก้ไว้แล้ว (รหัส ปณ. เดียวกัน ข้อความใกล้กัน) -> ใช้ฉบับที่แอดมินแก้
+  if (old && old.edited && String(old.postcode || '') === String(item.postcode || '') &&
+      similarity(compactTh(old.address), compactTh(item.address)) >= 0.6) {
+    old.imgTime = Math.max(old.imgTime || 0, imgTime || 0);
+    old.savedAt = now;
+    return { entry: old, keptEdited: true };
+  }
+  book[key] = {
+    psid: item.psid || '', uid: item.userId || '', fbName: item.fbName || '',
+    recipientName: item.recipientName || '', address: item.address || '', postcode: item.postcode || '', phone: item.phone || '',
+    raw: String(item.raw || '').slice(0, 1500), imgTime: imgTime || now, savedAt: now, edited: false
+  };
+  const keys = Object.keys(book);
+  if (keys.length > IMG_ADDR_BOOK_MAX) {
+    keys.sort((a, b) => (book[a].savedAt || 0) - (book[b].savedAt || 0));
+    for (const k of keys.slice(0, keys.length - IMG_ADDR_BOOK_MAX)) delete book[k];
+  }
+  return { entry: book[key], keptEdited: false };
+}
+// แอดมินแก้ที่อยู่ของลูกค้าที่มาจากรูป -> บันทึกฉบับที่แก้ (ลบที่อยู่ทิ้ง = ลบที่บันทึกไว้)
+function syncImgAddr(pageData, item, edited) {
+  const key = item && item.addrBookKey;
+  if (!key) return;
+  const book = getImgAddrBook(pageData);
+  const e = book[key];
+  if (!e) return;
+  if (!String(item.address || '').trim()) {
+    delete book[key];
+    delete item.addrBookKey; delete item.addrSaved;
+    return;
+  }
+  Object.assign(e, { recipientName: item.recipientName || '', address: item.address || '', postcode: item.postcode || '', phone: item.phone || '' });
+  if (edited) { e.edited = true; e.editedAt = Date.now(); }
+  item.addrSaved = { at: e.imgTime || e.savedAt || 0, edited: !!e.edited };
+}
+const thDate = (ms) => { try { return new Date(ms).toLocaleDateString('th-TH', { timeZone: 'Asia/Bangkok', day: 'numeric', month: 'short', year: '2-digit' }); } catch (e) { return ''; } };
 
 async function scanConversationForAddress(convId, token, customerId, opts = {}) {
   const maxPages = opts.maxPages || 15;      // 15 หน้า x 100 = ย้อนหลังได้ราว 1,500 ข้อความ
@@ -7310,14 +7374,17 @@ app.get('/', (req, res) => {
                 return '<div class="mt-1 text-[11px] font-semibold text-rose-600">❌ ไม่มีรหัสไปรษณีย์ ' + escapeHtml(b.addrZip) + ' ในประเทศไทย ตรวจช่องรหัส ปณ.</div>';
             }
             const opts = b.addrOptions || [];
-            const imgNote = b.addrFromImage ? '<div class="text-[11px] font-semibold text-amber-700 mb-1">🖼️ อ่านที่อยู่จากรูป โปรดตรวจสอบอีกที</div>' : '';
-            if(!opts.length) return imgNote ? '<div class="mt-1 rounded-md bg-amber-50 border border-amber-300 p-1.5">' + imgNote + '</div>' : '';
+            const savedAt = b.addrSaved && b.addrSaved.at ? new Date(b.addrSaved.at).toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' }) : '';
+            const imgNote = b.addrFromImage ? '<div class="text-[11px] font-semibold text-amber-700 mb-1">🖼️ ' + (b.addrSaved ? 'ใช้ที่อยู่ที่บันทึกไว้จากรูป' + (savedAt ? ' (ลูกค้าส่งเมื่อ ' + escapeHtml(savedAt) + ')' : '') + ' โปรดตรวจสอบอีกที' : 'อ่านที่อยู่จากรูป โปรดตรวจสอบอีกที') + '</div>'
+                + (b.addrBookKey ? '<div class="text-[10px] text-amber-700 mb-1">💾 ระบบจำที่อยู่นี้ไว้ใช้ครั้งหน้าแล้ว · ถ้าแก้ไข ระบบจะจำตามที่แก้</div>' : '') : '';
+            const savedNote = !b.addrFromImage && b.addrSaved ? '<div class="text-[11px] text-emerald-700 mb-1">💾 ที่อยู่ที่บันทึกไว้จากรูป' + (b.addrSaved.edited ? ' (แอดมินแก้ไขแล้ว)' : '') + ' · ใช้อัตโนมัติครั้งหน้า</div>' : '';
+            if(!opts.length) return imgNote ? '<div class="mt-1 rounded-md bg-amber-50 border border-amber-300 p-1.5">' + imgNote + '</div>' : (savedNote ? '<div class="mt-1">' + savedNote + '</div>' : '');
             const needCheck = b.addrCheck === 'check' || b.addrGuess;
             const imgOnly = !!imgNote && !needCheck; // ที่อยู่จากรูป -> กรอบสีเหลือง (แม้ตำบลจะถูกแล้ว)
             const auto = !needCheck && b.autoLoc && b.addrMatch >= 0; // 🤖 ระบบเลือกตัว ★ ให้แล้ว
             const sel = needCheck && b.addrMatch >= 0 ? -1 : b.addrMatch; // ตัวที่เดา (★) ให้แอดมินเลือกยืนยันเอง
             let html = '<div class="mt-1 rounded-md ' + (needCheck || imgOnly ? 'bg-amber-50 border border-amber-300 p-1.5' : auto ? 'bg-emerald-50 border border-emerald-300 p-1.5' : '') + '">';
-            html += imgNote;
+            html += imgNote + savedNote;
             if (auto && imgOnly) html += '<div class="text-[11px] text-amber-700 mb-1">🤖 ระบบเลือกตำบล/อำเภอที่ใกล้เคียงที่สุด (★) ให้แล้ว · ไม่ถูกเลือกใหม่ได้</div>';
             if (auto && !imgOnly) html += '<div class="text-[11px] font-semibold text-emerald-700 mb-1">🤖 ระบบเลือกตำบล/อำเภอที่ใกล้เคียงที่สุด (★) ให้แล้ว' + (b.autoLoc.prevZip ? ' · เปลี่ยนรหัส ปณ. ' + escapeHtml(b.autoLoc.prevZip) + ' → ' + escapeHtml(b.autoLoc.z) : '') + ' · ไม่ถูกเลือกใหม่ได้</div>';
             if(needCheck && b.addrAltZip) {
@@ -9578,15 +9645,30 @@ async function runBuyersJob(pageData, s, matched) {
 
         let info = extractAddressInfo(msgs);
         // 🖼️ หาที่อยู่จากข้อความไม่เจอ -> ลองอ่านจากรูปที่ลูกค้าส่ง (ถ้าตั้งเซิร์ฟเวอร์ OCR ที่อยู่ไว้)
-        let fromImage = false;
-        if (!info && msgs.some(m => m.images && m.images.length)) {
-          const r = await ocrAddressFromImages(pageData, msgs, (i, n) => { job.message = 'กำลังอ่านที่อยู่จากรูปของ ' + (c.name || userId) + ' (รูป ' + i + '/' + n + ')'; });
-          if (r && r.info) { info = r.info; fromImage = true; }
-          else if (r) item.note = 'อ่านรูปในแชท ' + r.tried + ' รูปแล้ว ยังไม่พบที่อยู่' + (r.error ? ' (' + String(r.error).slice(0, 80) + ')' : '');
+        // 💾 เคยอ่านที่อยู่จากรูปของลูกค้าคนนี้ไว้แล้ว -> อ่านเฉพาะรูปที่ส่งมาทีหลัง ไม่เจอที่อยู่ใหม่ = ใช้ที่อยู่ที่บันทึกไว้
+        let fromImage = false, imgTime = 0, fromBook = null;
+        if (!info) {
+          const saved = findImgAddr(pageData, item.psid, userId);
+          const after = saved ? Math.max(saved.imgTime || 0, saved.checkedUntil || 0) : 0;
+          const ocrMsgs = after ? msgs.filter(m => (m.time || 0) > after) : msgs;
+          const imgCount = ocrMsgs.reduce((n, m) => n + ((m.images && m.images.length) || 0), 0);
+          if (imgCount) {
+            const r = await ocrAddressFromImages(pageData, ocrMsgs, (i, n) => { job.message = 'กำลังอ่านที่อยู่จากรูปของ ' + (c.name || userId) + ' (รูป ' + i + '/' + n + ')'; });
+            if (r && r.info) { info = r.info; fromImage = true; imgTime = r.time || 0; }
+            else if (r && saved) {
+              // อ่านรูปใหม่ครบทุกรูปแล้วไม่มีที่อยู่ -> รอบหน้าไม่ต้องอ่านรูปชุดนี้ซ้ำ
+              if (!r.error && r.tried >= imgCount) saved.checkedUntil = Math.max(...ocrMsgs.filter(m => m.images && m.images.length).map(m => m.time || 0));
+            }
+            else if (r) item.note = 'อ่านรูปในแชท ' + r.tried + ' รูปแล้ว ยังไม่พบที่อยู่' + (r.error ? ' (' + String(r.error).slice(0, 80) + ')' : '');
+          }
+          if (!info && saved) {
+            info = { recipientName: saved.recipientName || '', address: saved.address || '', postcode: saved.postcode || '', phone: saved.phone || '', raw: saved.raw || '' };
+            fromBook = saved;
+          }
         }
         if (info) {
           Object.assign(item, info);
-          if (fromImage) item.addrFromImage = true;
+          if (fromImage || (fromBook && !fromBook.edited)) item.addrFromImage = true;
           // จัดรูปแบบที่อยู่ให้ถูกต้อง (เติม ต./อ./จ. และรหัสไปรษณีย์จากฐานข้อมูล)
           if (!thaiAddrDb) await loadThaiAddressDb();
           const fixed = smartThaiAddress(item.address, item.postcode);
@@ -9599,6 +9681,25 @@ async function runBuyersJob(pageData, s, matched) {
           if (fromImage) item.note = '🖼️ อ่านที่อยู่จากรูปที่ลูกค้าส่ง (OCR) กรุณาตรวจชื่อ/ที่อยู่/เบอร์อีกครั้ง' + (item.note ? ' · ' + item.note : '');
           delete item.autoLoc;
           autoPickLocation(item);
+          if (fromImage) {
+            // 💾 บันทึกที่อยู่ที่อ่านจากรูปไว้ใช้ครั้งหน้า
+            const sv = saveImgAddr(pageData, item, imgTime);
+            if (sv && sv.keptEdited) {
+              // รูปนี้คือที่อยู่เดิมที่แอดมินแก้ไว้แล้ว -> ใช้ฉบับที่แอดมินแก้
+              Object.assign(item, { recipientName: sv.entry.recipientName || item.recipientName, address: sv.entry.address, postcode: sv.entry.postcode, phone: sv.entry.phone || item.phone });
+              fromBook = sv.entry; fromImage = false;
+              delete item.addrFromImage; delete item.autoLoc;
+            }
+            if (sv) item.addrBookKey = String(item.psid || item.userId);
+          }
+          if (fromBook) {
+            item.addrBookKey = String(item.psid || item.userId);
+            item.addrSaved = { at: fromBook.imgTime || fromBook.savedAt || 0, edited: !!fromBook.edited };
+            // ที่อยู่ที่แอดมินแก้/เลือกตำบลไว้แล้ว ไม่ต้องให้ยืนยันซ้ำ
+            if (fromBook.edited && checkAddressAgainstZip(item.address, item.postcode).status === 'ok') item.addrGuess = false;
+            const d = thDate(fromBook.imgTime || fromBook.savedAt);
+            item.note = '💾 ใช้ที่อยู่ที่บันทึกไว้จากรูป' + (d ? ' (ลูกค้าส่งเมื่อ ' + d + ')' : '') + (fromBook.edited ? ' · แอดมินแก้ไขแล้ว' : ' · กรุณาตรวจชื่อ/ที่อยู่/เบอร์อีกครั้ง');
+          }
           if (!item.recipientName) item.recipientName = item.fbName;
           item.status = 'found';
           job.found++;
@@ -9949,10 +10050,13 @@ app.post('/api/live/buyers/update', checkAuth, (req, res) => {
   const item = s.buyers.get(String(b.userId));
   if (!item) return res.json({ success: false, error: 'ไม่พบลูกค้าคนนี้' });
   if ((typeof b.address === 'string' && b.address.slice(0, 1000) !== item.address) || (typeof b.postcode === 'string' && b.postcode.slice(0, 1000) !== item.postcode)) { delete item.autoLoc; delete item.addrFromImage; }
+  const before = [item.recipientName, item.address, item.phone, item.postcode].join('|');
   ['recipientName', 'address', 'phone', 'postcode'].forEach(k => {
     if (typeof b[k] === 'string') item[k] = b[k].slice(0, 1000);
   });
   if (item.addrGuess && checkAddressAgainstZip(item.address, item.postcode).status === 'ok' && b.confirmAddress) item.addrGuess = false;
+  // 💾 ที่อยู่ที่มาจากรูป: แอดมินแก้ = บันทึกฉบับที่แก้ไว้ใช้ครั้งหน้า
+  if (before !== [item.recipientName, item.address, item.phone, item.postcode].join('|')) syncImgAddr(ctx.pageData, item, true);
   item.status = 'manual';
   res.json({ success: true });
 });
@@ -9974,6 +10078,7 @@ app.post('/api/live/buyers/set-location', checkAuth, async (req, res) => {
   item.postcode = loc.z;
   item.addrGuess = false;
   delete item.autoLoc; // แอดมินเลือกเอง
+  syncImgAddr(ctx.pageData, item, true); // 💾 ที่อยู่จากรูป: จำตำบลที่แอดมินเลือก
   item.status = 'manual';
   if (item.shipStatus === 'error') item.shipNote = '';
   res.json({ success: true, address: item.address });
@@ -10013,6 +10118,7 @@ app.post('/api/live/buyers/split-address', checkAuth, async (req, res) => {
   item.addrGuess = guess;
   delete item.autoLoc;
   if (autoPickLocation(item)) guess = false;
+  syncImgAddr(ctx.pageData, item, true); // 💾 ที่อยู่จากรูป: บันทึกตามที่แยกใหม่
   item.status = 'manual';
   if (item.shipStatus === 'error') item.shipNote = '';
   const chk = thaiAddrDb ? checkAddressAgainstZip(item.address, item.postcode) : { status: 'nodb' };
@@ -10042,6 +10148,7 @@ app.post('/api/live/buyers/fix-address', checkAuth, async (req, res) => {
       item.addrGuess = !!r.guess;
       delete item.autoLoc;
       autoPickLocation(item);
+      syncImgAddr(ctx.pageData, item, false); // 💾 ที่อยู่จากรูป: บันทึกฉบับที่จัดรูปแบบแล้ว
       fixed++;
     } else {
       item.note = 'จัดรูปแบบที่อยู่ไม่ได้ ตรวจชื่อตำบล/อำเภอ/จังหวัด';
