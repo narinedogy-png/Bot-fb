@@ -1612,20 +1612,29 @@ async function callOcrServerNow(base, key, buf, noWait) {
 const ocrPingState = new Map(); // url -> { at, ok, error }
 async function pingOcrServers() {
   const bases = new Set();
+  const addrBases = new Set();
   for (const u of Object.values(usersDB)) {
     for (const pd of Object.values((u && u.pages) || {})) {
       const c = pd && pd.config;
       if (c && c.slipProvider === 'ocr' && c.enableSlipVerify) for (const s of ocrServerList(c)) bases.add(s.base);
+      // 🖼️ เซิร์ฟเวอร์ OCR ที่อยู่ (ตั้งใน Bee Move) -> ปลุกด้วย ไม่ให้หลับ
+      const bm = c && c.beemove;
+      if (bm && bm.addrOcrUrl) for (const s of ocrServerList({ ocrServerUrl: bm.addrOcrUrl })) addrBases.add(s.base);
     }
   }
-  await Promise.all(Array.from(bases).map(async (b) => {
+  for (const b of bases) addrBases.delete(b); // ตัวที่ใช้ร่วมกับสลิป ให้ถือเป็นตัวสลิป (ปลุกครั้งเดียว)
+  const ping = async (b, isSlip) => {
     try { await axios.get(b + '/healthz', { timeout: 90000 }); ocrPingState.set(b, { at: Date.now(), ok: true }); }
     catch (e) {
       ocrPingState.set(b, { at: Date.now(), ok: false, error: e.response ? 'HTTP ' + e.response.status : e.message });
-      ocrQueue(b).downUntil = Date.now() + 2 * 60000; // หลายเซิร์ฟเวอร์: ส่งสลิปไปตัวอื่นก่อน
+      if (isSlip) ocrQueue(b).downUntil = Date.now() + 2 * 60000; // หลายเซิร์ฟเวอร์: ส่งสลิปไปตัวอื่นก่อน
       console.error('⚠️ [OCR Ping] ' + b + ' ไม่ตอบ:', e.message);
     }
-  }));
+  };
+  await Promise.all([
+    ...Array.from(bases).map(b => ping(b, true)),
+    ...Array.from(addrBases).map(b => ping(b, false))
+  ]);
 }
 // ===== เทียบเลขที่รายการบนสลิปกับ QR แบบทนต่อ OCR อ่านเพี้ยน =====
 // OCR มักสับสนตัวที่หน้าตาคล้ายกัน: I l 1 | ) ( ] [ ! / ,  O 0 Q D,  S 5,  B 8,  Z 2,  G 6
