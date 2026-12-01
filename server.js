@@ -2295,6 +2295,7 @@ function addrOcrRun(base, fn) {
   q.tail = p.catch(() => {});
   return p;
 }
+// ส่งรูปไปเซิร์ฟเวอร์ที่คิวว่างที่สุด
 function pickAddrOcrServer(list) {
   let best = list[0], bw = Infinity;
   for (const sv of list) { const w = (addrOcrQueues.get(sv.base) || {}).waiting || 0; if (w < bw) { bw = w; best = sv; } }
@@ -6584,7 +6585,6 @@ app.get('/', (req, res) => {
             found: ['พบที่อยู่', 'bg-emerald-100 text-emerald-700'],
             manual: ['แก้ไขเองแล้ว', 'bg-blue-100 text-blue-700'],
             notfound: ['ไม่พบที่อยู่ในแชท', 'bg-amber-100 text-amber-700'],
-            ocrwait: ['รออ่านรูป', 'bg-sky-100 text-sky-700'],
             nochat: ['ไม่พบแชท', 'bg-rose-100 text-rose-700'],
             error: ['ผิดพลาด', 'bg-rose-100 text-rose-700'],
             pending: ['รอค้นหา', 'bg-slate-200 text-slate-600']
@@ -9199,11 +9199,7 @@ async function runBuyersJob(pageData, s, matched) {
     return new Map();
   }));
 
-  // 🖼️ คนที่ต้องอ่านที่อยู่จากรูป -> เก็บไว้ทำทีหลัง (ทำคนที่มีที่อยู่เป็นข้อความให้ครบก่อน)
-  const ocrDeferred = [];
-  const addrOcrN = addrOcrServers(pageData).length;
-  const addrOcrOn = addrOcrN > 0;
-  const processOne = async ([userId, c], preMsgs) => {
+  const processOne = async ([userId, c]) => {
     job.message = 'กำลังค้นหาที่อยู่ของ ' + (c.name || userId);
 
     const prev = s.buyers.get(userId);
@@ -9241,8 +9237,8 @@ async function runBuyersJob(pageData, s, matched) {
         if (!c.psid) c.psid = item.psid;
         psidMap.set(userId, item.psid);
 
-        let msgs = preMsgs || [];
-        if (!preMsgs) try {
+        let msgs = [];
+        try {
           const convId = await findConversationId(pageId, token, item.psid);
           if (convId) {
             job.message = 'กำลังอ่านแชทย้อนหลังของ ' + (c.name || userId);
@@ -9254,21 +9250,12 @@ async function runBuyersJob(pageData, s, matched) {
           item.note = 'อ่านแชทจาก Facebook ไม่สำเร็จ: ' + graphErrorMessage(e);
         }
         // สำรอง: ใช้ข้อความที่ระบบเก็บไว้จาก Webhook
-        if (!msgs.length && !preMsgs) msgs = (inboxLog.get(item.psid) || []).map(m => ({ text: m.text, time: m.time }));
+        if (!msgs.length) msgs = (inboxLog.get(item.psid) || []).map(m => ({ text: m.text, time: m.time }));
 
         let info = extractAddressInfo(msgs);
         // 🖼️ หาที่อยู่จากข้อความไม่เจอ -> ลองอ่านจากรูปที่ลูกค้าส่ง (ถ้าตั้งเซิร์ฟเวอร์ OCR ที่อยู่ไว้)
         let fromImage = false;
-        if (!info && !preMsgs && addrOcrOn && msgs.some(m => m.images && m.images.length)) {
-          // รอบแรก: ยังไม่อ่านรูป -> ไปต่อคิวท้าย
-          ocrDeferred.push({ entry: [userId, c], msgs });
-          item.status = 'ocrwait';
-          item.note = '⏳ ไม่พบที่อยู่เป็นข้อความ · รออ่านที่อยู่จากรูป (ทำหลังคนอื่นเสร็จ)';
-          if (prev) for (const k of ['beemoveOrderId', 'trackingNo', 'partnerName', 'shipStatus', 'shipNote', 'notified']) if (prev[k] !== undefined) item[k] = prev[k];
-          s.buyers.set(userId, item);
-          return;
-        }
-        if (!info && preMsgs && msgs.some(m => m.images && m.images.length)) {
+        if (!info && msgs.some(m => m.images && m.images.length)) {
           const r = await ocrAddressFromImages(pageData, msgs, (i, n) => { job.message = 'กำลังอ่านที่อยู่จากรูปของ ' + (c.name || userId) + ' (รูป ' + i + '/' + n + ')'; });
           if (r && r.info) { info = r.info; fromImage = true; }
           else if (r) item.note = 'อ่านรูปในแชท ' + r.tried + ' รูปแล้ว ยังไม่พบที่อยู่' + (r.error ? ' (' + String(r.error).slice(0, 80) + ')' : '');
@@ -9307,7 +9294,6 @@ async function runBuyersJob(pageData, s, matched) {
         if (prev[k] !== undefined) item[k] = prev[k];
       }
     }
-    if (preMsgs) s.buyers.delete(userId); // ที่อยู่จากรูป -> ย้ายไปท้ายรายการ
     s.buyers.set(userId, item);
     job.done++;
   };
@@ -9322,20 +9308,6 @@ async function runBuyersJob(pageData, s, matched) {
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, list.length) }, worker));
-
-  // 🖼️ รอบท้าย: อ่านที่อยู่จากรูป เฉพาะคนที่หาจากข้อความไม่เจอ (ทีละคน · เซิร์ฟเวอร์ OCR อ่านได้ทีละรูป)
-  // หลายเซิร์ฟเวอร์ = อ่านพร้อมกันหลายคน (1 คนต่อ 1 เซิร์ฟเวอร์)
-  let ocrIdx = 0, ocrDone = 0;
-  const ocrWorker = async () => {
-    while (!job.shouldStop && ocrIdx < ocrDeferred.length) {
-      const d = ocrDeferred[ocrIdx++];
-      job.message = 'อ่านที่อยู่จากรูป ' + (ocrDone + 1) + '/' + ocrDeferred.length + ' คน' + (addrOcrN > 1 ? ' (พร้อมกัน ' + addrOcrN + ' เซิร์ฟเวอร์)' : '');
-      try { await processOne(d.entry, d.msgs); } catch (e) { console.error('❌ [Buyers Job OCR]', e.message); job.done++; }
-      ocrDone++;
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(Math.max(1, addrOcrN), ocrDeferred.length) }, ocrWorker));
-  if (job.shouldStop) for (const d of ocrDeferred) { const it = s.buyers.get(d.entry[0]); if (it && it.status === 'ocrwait') { it.status = 'notfound'; it.note = 'หยุดก่อนอ่านที่อยู่จากรูป'; } }
 
   job.running = false;
   job.message = job.shouldStop ? 'หยุดการค้นหาแล้ว' : ('เสร็จสิ้น: มีที่อยู่ ' + job.found + ' จาก ' + job.total + ' คน');
