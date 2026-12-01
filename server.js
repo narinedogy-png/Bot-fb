@@ -3363,6 +3363,8 @@ app.get('/', (req, res) => {
     <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
     <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <style> body { font-family: 'Sarabun', sans-serif; }
+    /* 👁 ใช้ปุ่มแสดงรหัสของระบบเอง (ซ่อนปุ่มของ Edge ไม่ให้ขึ้นซ้ำ 2 ปุ่ม) */
+    input::-ms-reveal, input::-ms-clear { display: none; }
     /* 📱 มือถือ (จอแคบกว่า 768px) */
     @media (max-width: 767px) {
         #app-main { padding: 0.75rem; }
@@ -3396,6 +3398,30 @@ app.get('/', (req, res) => {
                     <input type="password" id="auth-pass" class="w-full p-3 text-sm border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500" placeholder="กรอกรหัสผ่าน">
                 </div>
                 <button type="button" id="auth-btn" onclick="handleAuth()" class="w-full py-3 bg-blue-600 text-white font-medium text-sm rounded-xl hover:bg-blue-700 shadow-md">เข้าสู่ระบบ</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 🗑️ ยืนยันลบเพจ (กันกดผิด) -->
+    <div id="delpage-modal" class="hidden fixed inset-0 bg-slate-900/60 flex items-center justify-center z-50 p-4" onclick="if(event.target === this) closeDeletePage()">
+        <div class="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6 space-y-4">
+            <div class="flex items-center justify-between">
+                <h3 class="text-lg font-bold text-rose-600">🗑️ ลบเพจออกจากระบบ?</h3>
+                <button type="button" onclick="closeDeletePage()" class="text-slate-400 hover:text-slate-600 text-xl leading-none" aria-label="ปิด">×</button>
+            </div>
+            <div class="rounded-xl bg-rose-50 border border-rose-200 p-3">
+                <div class="text-xs text-rose-700">เพจที่จะลบ</div>
+                <div id="delpage-name" class="text-base font-bold text-rose-800 break-words"></div>
+            </div>
+            <ul class="text-xs text-slate-600 space-y-1 list-disc pl-5">
+                <li>บอตจะหยุดตอบคอมเมนต์ แชท และตรวจสลิปของเพจนี้ทันที</li>
+                <li>การตั้งค่า, session ไลฟ์, ประวัติตรวจสลิป และรายชื่อที่อยู่ของเพจนี้จะถูกลบทั้งหมด</li>
+                <li class="font-semibold text-rose-600">ลบแล้วกู้คืนไม่ได้ ต้องเพิ่มเพจและตั้งค่าใหม่ทั้งหมด</li>
+            </ul>
+            <div id="delpage-msg" class="text-xs"></div>
+            <div class="flex gap-2">
+                <button type="button" id="delpage-cancel" onclick="closeDeletePage()" class="flex-1 py-2.5 text-sm font-semibold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700">ยกเลิก</button>
+                <button type="button" id="delpage-btn" onclick="confirmDeletePage()" class="flex-1 py-2.5 text-sm font-semibold rounded-xl bg-rose-600 hover:bg-rose-700 text-white">ยืนยันลบเพจ</button>
             </div>
         </div>
     </div>
@@ -4597,26 +4623,51 @@ app.get('/', (req, res) => {
             loadConfigForActivePage();
         }
 
-        async function deleteCurrentPage() {
+        // 🗑️ ลบเพจ: เด้งหน้าต่างให้กดยืนยันอีกครั้ง (กันกดผิด) · ปุ่มที่เลือกไว้ตอนเปิดคือ "ยกเลิก"
+        let delPageTarget = '';
+        function deleteCurrentPage() {
             if(!currentActivePageId) return alert('⚠️ ไม่มีเพจให้ลบครับ');
-            if(!confirm('⚠️ ยืนยันการลบเพจนี้ออกจากระบบ? บอตและข้อมูลตั้งค่าของเพจนี้จะถูกลบออก')) return;
-
+            delPageTarget = currentActivePageId;
+            const sel = document.getElementById('active-page-selector');
+            const opt = sel && sel.options[sel.selectedIndex];
+            document.getElementById('delpage-name').innerText = (opt && opt.value === currentActivePageId ? opt.text : '') || ('Page ID ' + currentActivePageId);
+            const msg = document.getElementById('delpage-msg'); msg.className = 'text-xs'; msg.innerText = '';
+            const btn = document.getElementById('delpage-btn'); btn.disabled = false; btn.innerText = 'ยืนยันลบเพจ';
+            document.getElementById('delpage-modal').classList.remove('hidden');
+            setTimeout(function() { document.getElementById('delpage-cancel').focus(); }, 50);
+        }
+        function closeDeletePage() {
+            document.getElementById('delpage-modal').classList.add('hidden');
+            delPageTarget = '';
+        }
+        document.addEventListener('keydown', function(e) {
+            if(e.key === 'Escape' && !document.getElementById('delpage-modal').classList.contains('hidden')) closeDeletePage();
+        });
+        async function confirmDeletePage() {
+            const pageId = delPageTarget;
+            if(!pageId) return closeDeletePage();
+            const btn = document.getElementById('delpage-btn');
+            const msg = document.getElementById('delpage-msg');
+            btn.disabled = true; btn.innerText = 'กำลังลบ...';
             try {
                 const res = await fetch('/api/user/delete-page?token=' + authToken, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ pageId: currentActivePageId })
+                    body: JSON.stringify({ pageId: pageId })
                 });
                 const data = await res.json();
                 if(data.success) {
+                    closeDeletePage();
                     alert('🗑️ ลบเพจออกจากระบบเรียบร้อยแล้ว');
-                    currentActivePageId = '';
+                    if(currentActivePageId === pageId) currentActivePageId = '';
                     loadUserPages();
                 } else {
-                    alert('❌ ลบเพจไม่สำเร็จ: ' + data.error);
+                    msg.className = 'text-xs text-rose-600'; msg.innerText = '❌ ลบเพจไม่สำเร็จ: ' + data.error;
+                    btn.disabled = false; btn.innerText = 'ยืนยันลบเพจ';
                 }
             } catch(e) {
-                alert('❌ เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์');
+                msg.className = 'text-xs text-rose-600'; msg.innerText = '❌ เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์';
+                btn.disabled = false; btn.innerText = 'ยืนยันลบเพจ';
             }
         }
 
@@ -4714,7 +4765,37 @@ app.get('/', (req, res) => {
             window.location.href = 'https://www.facebook.com/v19.0/dialog/oauth?client_id=' + appId + '&redirect_uri=' + redirectUri + '&scope=' + scope + '&auth_type=rerequest&response_type=token';
         }
 
+        // 👁 ปุ่มแสดง/ซ่อนรหัส ในช่องรหัสผ่านทุกช่อง (Chrome ไม่มีปุ่มนี้ให้เอง)
+        function addPasswordToggles() {
+            document.querySelectorAll('input[type="password"]').forEach(function(inp) {
+                if (inp.dataset.eye) return;
+                inp.dataset.eye = '1';
+                const wrap = document.createElement('div');
+                wrap.style.position = 'relative';
+                wrap.style.display = 'block';
+                inp.parentNode.insertBefore(wrap, inp);
+                wrap.appendChild(inp);
+                inp.style.paddingRight = '2.75rem';
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.tabIndex = -1;
+                b.title = 'แสดงรหัส';
+                b.setAttribute('aria-label', 'แสดงรหัส');
+                b.textContent = '👁';
+                b.style.cssText = 'position:absolute;top:0;bottom:0;right:0;padding:0 0.75rem;display:flex;align-items:center;background:transparent;border:0;cursor:pointer;color:#64748b;font-size:16px;line-height:1;';
+                b.onclick = function() {
+                    const show = inp.type === 'password';
+                    inp.type = show ? 'text' : 'password';
+                    b.textContent = show ? '🙈' : '👁';
+                    b.title = show ? 'ซ่อนรหัส' : 'แสดงรหัส';
+                    b.setAttribute('aria-label', b.title);
+                };
+                wrap.appendChild(b);
+            });
+        }
+
         window.onload = () => {
+            addPasswordToggles();
             const hash = window.location.hash;
             if(hash.includes('access_token')) {
                 const token = new URLSearchParams(hash.substring(1)).get('access_token');
