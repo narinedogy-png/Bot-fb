@@ -4195,6 +4195,10 @@ app.get('/', (req, res) => {
                                 <div><label class="text-xs font-semibold text-slate-600 block mb-1">URL เซิร์ฟเวอร์ OCR ที่อยู่ <span class="font-normal text-slate-400">(ว่าง = ไม่อ่านรูป)</span></label><input id="bm-addr-ocr-url" autocomplete="off" class="w-full p-2 text-sm border border-slate-200 rounded-lg bg-white" placeholder="https://address-ocr-xxxx.onrender.com"></div>
                                 <div><label class="text-xs font-semibold text-slate-600 block mb-1">รหัสลับ (OCR_SECRET) <span id="bm-addr-ocr-key-state" class="font-normal text-slate-400"></span></label><input type="password" id="bm-addr-ocr-key" autocomplete="new-password" class="w-full p-2 text-sm border border-slate-200 rounded-lg bg-white" placeholder="เว้นว่าง = ไม่เปลี่ยน"></div>
                             </div>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <button type="button" onclick="testAddrOcr(this)" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-white hover:bg-slate-900">🔌 ทดสอบการเชื่อมต่อ</button>
+                                <span id="bm-addr-ocr-result" class="text-xs text-slate-600"></span>
+                            </div>
                         </div>
 
                         <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
@@ -7366,6 +7370,35 @@ app.get('/', (req, res) => {
             return body;
         }
 
+        // 🏠 ทดสอบเซิร์ฟเวอร์ OCR ที่อยู่ (ใช้ค่าที่กรอกอยู่ ยังไม่ต้องกดบันทึก)
+        async function testAddrOcr(btn) {
+            if(!currentActivePageId) return alert('กรุณาเลือกเพจก่อน');
+            const out = document.getElementById('bm-addr-ocr-result');
+            const url = document.getElementById('bm-addr-ocr-url').value.trim();
+            const key = document.getElementById('bm-addr-ocr-key').value.trim();
+            btn.disabled = true;
+            out.className = 'text-xs text-slate-600';
+            out.innerText = '⏳ กำลังเชื่อมต่อ... (ถ้าเซิร์ฟเวอร์หลับอยู่ อาจรอถึง 1 นาที)';
+            try {
+                const d = await (await fetch(bmUrl('/api/beemove/addr-ocr-test'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: url, key: key }) })).json();
+                if(d.success) {
+                    out.className = 'text-xs text-emerald-700 font-semibold';
+                    out.innerText = '✅ เชื่อมต่อได้ · ' + d.host + ' · เวอร์ชัน ' + (d.version || '-') + ' · ' + (d.ready ? 'พร้อมอ่าน' : 'กำลังโหลดภาษา (รอสักครู่)')
+                        + (d.queue ? ' · คิว ' + d.queue : '') + (d.memMB ? ' · แรม ' + d.memMB + ' MB' : '') + ' · ' + d.ms + ' ms'
+                        + (d.keyFrom === 'slip' ? ' · ใช้รหัสลับเดียวกับ OCR สลิป' : '')
+                        + (d.quickCheckWarn ? ' · ⚠️ ไม่ใช่ไฟล์ address-ocr (ถ้าใช้ไฟล์ slip-ocr ต้องตั้ง OCR_QUICK_CHECK=0)' : '')
+                        + ' · อย่าลืมกดบันทึก';
+                } else {
+                    out.className = 'text-xs text-rose-600 font-semibold';
+                    out.innerText = '❌ ' + (d.host ? d.host + ' · ' : '') + d.error;
+                }
+            } catch(e) {
+                out.className = 'text-xs text-rose-600 font-semibold';
+                out.innerText = '❌ ทดสอบไม่สำเร็จ: ' + e.message;
+            }
+            btn.disabled = false;
+        }
+
         async function saveBeemove(silent) {
             if(!currentActivePageId) return alert('กรุณาเลือกเพจก่อน');
             const res = await fetch(bmUrl('/api/beemove/config'), {
@@ -8019,6 +8052,28 @@ app.post('/api/slip/ocr-test', checkAuth, async (req, res) => {
 });
 
 // 🖼️ ดูรูปสลิปจากประวัติตรวจสลิป (เฉพาะรูปที่อยู่ในประวัติของเพจตัวเอง · ไม่เก็บสำเนารูป)
+// 🏠 ทดสอบการเชื่อมต่อเซิร์ฟเวอร์ OCR ที่อยู่ (ใช้ค่าที่กรอกในหน้า Bee Move · ยังไม่บันทึกก็ทดสอบได้)
+app.post('/api/beemove/addr-ocr-test', checkAuth, async (req, res) => {
+  const pageData = usersDB[req.userId]?.pages[req.query.pageId];
+  if (!pageData) return res.json({ success: false, error: 'ไม่พบข้อมูลเพจนี้' });
+  const bm = getBeemoveConfig(pageData);
+  const b = req.body || {};
+  const base = String(b.url || bm.addrOcrUrl || '').trim().replace(/\/+$/, '');
+  const key = String(b.key || bm.addrOcrKey || pageData.config.ocrServerKey || '').split(',')[0].trim();
+  if (!/^https?:\/\//i.test(base)) return res.json({ success: false, error: 'กรุณาใส่ URL ของเซิร์ฟเวอร์ OCR ที่อยู่ (ขึ้นต้นด้วย https://)' });
+  if (!key) return res.json({ success: false, error: 'กรุณาใส่รหัสลับ (OCR_SECRET) หรือตั้งรหัส OCR สลิปไว้ก่อน' });
+  const t0 = Date.now();
+  try {
+    const r = await axios.get(base + '/status', { headers: { 'x-ocr-key': key }, timeout: 90000 });
+    const d = r.data || {};
+    res.json({ ...d, success: true, host: ocrHostName(base), ms: Date.now() - t0, keyFrom: b.key ? 'input' : bm.addrOcrKey ? 'saved' : 'slip',
+      quickCheckWarn: !/address/.test(String(d.version || '')) });
+  } catch (e) {
+    const st = e.response && e.response.status;
+    res.json({ success: false, host: ocrHostName(base), error: st === 401 ? 'รหัสลับไม่ตรงกับ OCR_SECRET ของเซิร์ฟเวอร์' : st === 404 ? 'URL ไม่ถูกต้อง (ไม่พบ /status)' : e.code === 'ECONNABORTED' ? 'เซิร์ฟเวอร์ไม่ตอบใน 90 วิ (อาจกำลังตื่นหรือ deploy อยู่ ลองใหม่อีกครั้ง)' : (st ? 'HTTP ' + st : e.message) });
+  }
+});
+
 app.get('/api/slip/image', checkAuth, async (req, res) => {
   const pageData = usersDB[req.userId]?.pages[req.query.pageId];
   if (!pageData) return res.status(404).send('ไม่พบเพจ');
