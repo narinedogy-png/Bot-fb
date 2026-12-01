@@ -2281,18 +2281,28 @@ async function fetchConversationMessages(pageId, token, psid) {
 // คืนค่า { messages: [...ทุกข้อความที่อ่าน], customerMsgs, info, pagesRead }
 // 🖼️ อ่านที่อยู่จากรูปที่ลูกค้าส่งในแชท (ใช้เฉพาะคนที่หาที่อยู่จากข้อความไม่เจอ)
 // ส่งรูปให้เซิร์ฟเวอร์ OCR ที่อยู่ (ตัวแยกจาก OCR สลิป) ทีละรูป จากรูปล่าสุดย้อนขึ้นไป · ข้ามรูปที่เป็นสลิป (มี QR)
-const addrOcrQueues = new Map();
+// 🔀 ใส่ได้หลายเซิร์ฟเวอร์ (คั่นด้วย ,) -> อ่านรูปพร้อมกันได้ตามจำนวนเซิร์ฟเวอร์ · รหัสลับใส่ตัวเดียว หรือคั่น , ตามลำดับ URL
+function addrOcrServers(pageData) {
+  const bm = getBeemoveConfig(pageData);
+  return ocrServerList({ ocrServerUrl: bm.addrOcrUrl || '', ocrServerKey: bm.addrOcrKey || pageData.config.ocrServerKey || '' });
+}
+const addrOcrQueues = new Map(); // base -> { tail, waiting }
 function addrOcrRun(base, fn) {
-  const prev = addrOcrQueues.get(base) || Promise.resolve();
-  const p = prev.catch(() => {}).then(fn);
-  addrOcrQueues.set(base, p.catch(() => {}));
+  let q = addrOcrQueues.get(base);
+  if (!q) { q = { tail: Promise.resolve(), waiting: 0 }; addrOcrQueues.set(base, q); }
+  q.waiting++;
+  const p = q.tail.catch(() => {}).then(fn).finally(() => { q.waiting--; });
+  q.tail = p.catch(() => {});
   return p;
 }
+function pickAddrOcrServer(list) {
+  let best = list[0], bw = Infinity;
+  for (const sv of list) { const w = (addrOcrQueues.get(sv.base) || {}).waiting || 0; if (w < bw) { bw = w; best = sv; } }
+  return best;
+}
 async function ocrAddressFromImages(pageData, customerMsgs, onMsg) {
-  const bm = getBeemoveConfig(pageData);
-  const base = String(bm.addrOcrUrl || '').trim().replace(/\/+$/, '');
-  if (!/^https?:\/\//i.test(base)) return null;
-  const key = String(bm.addrOcrKey || pageData.config.ocrServerKey || '').split(',')[0].trim();
+  const servers = addrOcrServers(pageData);
+  if (!servers.length) return null;
   const imgs = [];
   for (const m of customerMsgs.slice().sort((a, b) => (b.time || 0) - (a.time || 0))) for (const u of (m.images || [])) imgs.push({ url: u, time: m.time });
   let tried = 0, lastErr = '';
@@ -2302,6 +2312,8 @@ async function ocrAddressFromImages(pageData, customerMsgs, onMsg) {
     try {
       const dl = await axios.get(im.url, { responseType: 'arraybuffer', timeout: 20000, maxContentLength: 10 * 1024 * 1024 });
       const buf = Buffer.from(dl.data);
+      const sv = pickAddrOcrServer(servers);
+      const base = sv.base, key = sv.key;
       const out = await addrOcrRun(base, async () => {
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
@@ -4192,7 +4204,7 @@ app.get('/', (req, res) => {
                             <div class="text-sm font-semibold text-slate-700">🖼️ อ่านที่อยู่จากรูป (OCR)</div>
                             <p class="text-[11px] text-slate-500">ใช้เฉพาะลูกค้าที่หาที่อยู่จากข้อความในแชทไม่เจอ ระบบจะอ่านรูปที่ลูกค้าส่ง (ล่าสุด 5 รูป) · ข้ามรูปสลิป · แนะนำให้สร้างเซิร์ฟเวอร์ OCR แยกจากตัวตรวจสลิป (ตั้ง OCR_QUICK_CHECK=0)</p>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                                <div><label class="text-xs font-semibold text-slate-600 block mb-1">URL เซิร์ฟเวอร์ OCR ที่อยู่ <span class="font-normal text-slate-400">(ว่าง = ไม่อ่านรูป)</span></label><input id="bm-addr-ocr-url" autocomplete="off" class="w-full p-2 text-sm border border-slate-200 rounded-lg bg-white" placeholder="https://address-ocr-xxxx.onrender.com"></div>
+                                <div><label class="text-xs font-semibold text-slate-600 block mb-1">URL เซิร์ฟเวอร์ OCR ที่อยู่ <span class="font-normal text-slate-400">(หลายตัวคั่นด้วย , · ว่าง = ไม่อ่านรูป)</span></label><input id="bm-addr-ocr-url" autocomplete="off" class="w-full p-2 text-sm border border-slate-200 rounded-lg bg-white" placeholder="https://address-ocr-1.onrender.com, https://address-ocr-2.onrender.com"></div>
                                 <div><label class="text-xs font-semibold text-slate-600 block mb-1">รหัสลับ (OCR_SECRET) <span id="bm-addr-ocr-key-state" class="font-normal text-slate-400"></span></label><input type="password" id="bm-addr-ocr-key" autocomplete="new-password" class="w-full p-2 text-sm border border-slate-200 rounded-lg bg-white" placeholder="เว้นว่าง = ไม่เปลี่ยน"></div>
                             </div>
                             <div class="flex flex-wrap items-center gap-2">
@@ -6572,6 +6584,7 @@ app.get('/', (req, res) => {
             found: ['พบที่อยู่', 'bg-emerald-100 text-emerald-700'],
             manual: ['แก้ไขเองแล้ว', 'bg-blue-100 text-blue-700'],
             notfound: ['ไม่พบที่อยู่ในแชท', 'bg-amber-100 text-amber-700'],
+            ocrwait: ['รออ่านรูป', 'bg-sky-100 text-sky-700'],
             nochat: ['ไม่พบแชท', 'bg-rose-100 text-rose-700'],
             error: ['ผิดพลาด', 'bg-rose-100 text-rose-700'],
             pending: ['รอค้นหา', 'bg-slate-200 text-slate-600']
@@ -7385,16 +7398,18 @@ app.get('/', (req, res) => {
             out.innerText = '⏳ กำลังเชื่อมต่อ... (ถ้าเซิร์ฟเวอร์หลับอยู่ อาจรอถึง 1 นาที)';
             try {
                 const d = await (await fetch(bmUrl('/api/beemove/addr-ocr-test'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: url, key: key }) })).json();
-                if(d.success) {
-                    out.className = 'text-xs text-emerald-700 font-semibold';
-                    out.innerText = '✅ เชื่อมต่อได้ · ' + d.host + ' · เวอร์ชัน ' + (d.version || '-') + ' · ' + (d.ready ? 'พร้อมอ่าน' : 'กำลังโหลดภาษา (รอสักครู่)')
-                        + (d.queue ? ' · คิว ' + d.queue : '') + (d.memMB ? ' · แรม ' + d.memMB + ' MB' : '') + ' · ' + d.ms + ' ms'
-                        + (d.keyFrom === 'slip' ? ' · ใช้รหัสลับเดียวกับ OCR สลิป' : '')
-                        + (d.quickCheckWarn ? ' · ⚠️ ไม่ใช่ไฟล์ address-ocr (ถ้าใช้ไฟล์ slip-ocr ต้องตั้ง OCR_QUICK_CHECK=0)' : '')
-                        + ' · อย่าลืมกดบันทึก';
-                } else {
+                if(!d.servers) {
                     out.className = 'text-xs text-rose-600 font-semibold';
-                    out.innerText = '❌ ' + (d.host ? d.host + ' · ' : '') + d.error;
+                    out.innerText = '❌ ' + d.error;
+                } else {
+                    out.className = 'text-xs font-semibold ' + (d.success ? 'text-emerald-700' : 'text-rose-600');
+                    out.innerText = d.servers.map(function(x) {
+                        return x.success
+                            ? '✅ ' + x.host + ' · เวอร์ชัน ' + (x.version || '-') + ' · ' + (x.ready ? 'พร้อมอ่าน' : 'กำลังโหลดภาษา') + (x.queue ? ' · คิว ' + x.queue : '') + (x.memMB ? ' · แรม ' + x.memMB + ' MB' : '') + ' · ' + x.ms + ' ms'
+                                + (x.quickCheckWarn ? ' · ⚠️ ไม่ใช่ไฟล์ address-ocr (ถ้าใช้ slip-ocr ต้องตั้ง OCR_QUICK_CHECK=0)' : '')
+                            : '❌ ' + x.host + ' · ' + x.error;
+                    }).join('\n') + (d.keyFrom === 'slip' ? '\n(ใช้รหัสลับเดียวกับ OCR สลิป)' : '') + (d.success ? '\nอ่านพร้อมกันได้ ' + d.servers.length + ' รูป · อย่าลืมกดบันทึก' : '');
+                    out.style.whiteSpace = 'pre-line';
                 }
             } catch(e) {
                 out.className = 'text-xs text-rose-600 font-semibold';
@@ -8062,20 +8077,22 @@ app.post('/api/beemove/addr-ocr-test', checkAuth, async (req, res) => {
   if (!pageData) return res.json({ success: false, error: 'ไม่พบข้อมูลเพจนี้' });
   const bm = getBeemoveConfig(pageData);
   const b = req.body || {};
-  const base = String(b.url || bm.addrOcrUrl || '').trim().replace(/\/+$/, '');
-  const key = String(b.key || bm.addrOcrKey || pageData.config.ocrServerKey || '').split(',')[0].trim();
-  if (!/^https?:\/\//i.test(base)) return res.json({ success: false, error: 'กรุณาใส่ URL ของเซิร์ฟเวอร์ OCR ที่อยู่ (ขึ้นต้นด้วย https://)' });
-  if (!key) return res.json({ success: false, error: 'กรุณาใส่รหัสลับ (OCR_SECRET) หรือตั้งรหัส OCR สลิปไว้ก่อน' });
-  const t0 = Date.now();
-  try {
-    const r = await axios.get(base + '/status', { headers: { 'x-ocr-key': key }, timeout: 90000 });
-    const d = r.data || {};
-    res.json({ ...d, success: true, host: ocrHostName(base), ms: Date.now() - t0, keyFrom: b.key ? 'input' : bm.addrOcrKey ? 'saved' : 'slip',
-      quickCheckWarn: !/address/.test(String(d.version || '')) });
-  } catch (e) {
-    const st = e.response && e.response.status;
-    res.json({ success: false, host: ocrHostName(base), error: st === 401 ? 'รหัสลับไม่ตรงกับ OCR_SECRET ของเซิร์ฟเวอร์' : st === 404 ? 'URL ไม่ถูกต้อง (ไม่พบ /status)' : e.code === 'ECONNABORTED' ? 'เซิร์ฟเวอร์ไม่ตอบใน 90 วิ (อาจกำลังตื่นหรือ deploy อยู่ ลองใหม่อีกครั้ง)' : (st ? 'HTTP ' + st : e.message) });
-  }
+  const list = ocrServerList({ ocrServerUrl: String(b.url || bm.addrOcrUrl || ''), ocrServerKey: String(b.key || bm.addrOcrKey || pageData.config.ocrServerKey || '') });
+  if (!list.length) return res.json({ success: false, error: 'กรุณาใส่ URL ของเซิร์ฟเวอร์ OCR ที่อยู่ (ขึ้นต้นด้วย https://)' });
+  if (!list[0].key) return res.json({ success: false, error: 'กรุณาใส่รหัสลับ (OCR_SECRET) หรือตั้งรหัส OCR สลิปไว้ก่อน' });
+  const keyFrom = b.key ? 'input' : bm.addrOcrKey ? 'saved' : 'slip';
+  const servers = await Promise.all(list.map(async (sv) => {
+    const t0 = Date.now();
+    try {
+      const r = await axios.get(sv.base + '/status', { headers: { 'x-ocr-key': sv.key }, timeout: 90000 });
+      const d = r.data || {};
+      return { ...d, success: true, host: ocrHostName(sv.base), ms: Date.now() - t0, quickCheckWarn: !/address/.test(String(d.version || '')) };
+    } catch (e) {
+      const st = e.response && e.response.status;
+      return { success: false, host: ocrHostName(sv.base), error: st === 401 ? 'รหัสลับไม่ตรงกับ OCR_SECRET ของเซิร์ฟเวอร์' : st === 404 ? 'URL ไม่ถูกต้อง (ไม่พบ /status)' : e.code === 'ECONNABORTED' ? 'ไม่ตอบใน 90 วิ (อาจกำลังตื่น/deploy อยู่)' : (st ? 'HTTP ' + st : e.message) };
+    }
+  }));
+  res.json({ success: servers.every(x => x.success), servers, keyFrom });
 });
 
 app.get('/api/slip/image', checkAuth, async (req, res) => {
@@ -9182,7 +9199,11 @@ async function runBuyersJob(pageData, s, matched) {
     return new Map();
   }));
 
-  const processOne = async ([userId, c]) => {
+  // 🖼️ คนที่ต้องอ่านที่อยู่จากรูป -> เก็บไว้ทำทีหลัง (ทำคนที่มีที่อยู่เป็นข้อความให้ครบก่อน)
+  const ocrDeferred = [];
+  const addrOcrN = addrOcrServers(pageData).length;
+  const addrOcrOn = addrOcrN > 0;
+  const processOne = async ([userId, c], preMsgs) => {
     job.message = 'กำลังค้นหาที่อยู่ของ ' + (c.name || userId);
 
     const prev = s.buyers.get(userId);
@@ -9220,8 +9241,8 @@ async function runBuyersJob(pageData, s, matched) {
         if (!c.psid) c.psid = item.psid;
         psidMap.set(userId, item.psid);
 
-        let msgs = [];
-        try {
+        let msgs = preMsgs || [];
+        if (!preMsgs) try {
           const convId = await findConversationId(pageId, token, item.psid);
           if (convId) {
             job.message = 'กำลังอ่านแชทย้อนหลังของ ' + (c.name || userId);
@@ -9233,12 +9254,21 @@ async function runBuyersJob(pageData, s, matched) {
           item.note = 'อ่านแชทจาก Facebook ไม่สำเร็จ: ' + graphErrorMessage(e);
         }
         // สำรอง: ใช้ข้อความที่ระบบเก็บไว้จาก Webhook
-        if (!msgs.length) msgs = (inboxLog.get(item.psid) || []).map(m => ({ text: m.text, time: m.time }));
+        if (!msgs.length && !preMsgs) msgs = (inboxLog.get(item.psid) || []).map(m => ({ text: m.text, time: m.time }));
 
         let info = extractAddressInfo(msgs);
         // 🖼️ หาที่อยู่จากข้อความไม่เจอ -> ลองอ่านจากรูปที่ลูกค้าส่ง (ถ้าตั้งเซิร์ฟเวอร์ OCR ที่อยู่ไว้)
         let fromImage = false;
-        if (!info && msgs.some(m => m.images && m.images.length)) {
+        if (!info && !preMsgs && addrOcrOn && msgs.some(m => m.images && m.images.length)) {
+          // รอบแรก: ยังไม่อ่านรูป -> ไปต่อคิวท้าย
+          ocrDeferred.push({ entry: [userId, c], msgs });
+          item.status = 'ocrwait';
+          item.note = '⏳ ไม่พบที่อยู่เป็นข้อความ · รออ่านที่อยู่จากรูป (ทำหลังคนอื่นเสร็จ)';
+          if (prev) for (const k of ['beemoveOrderId', 'trackingNo', 'partnerName', 'shipStatus', 'shipNote', 'notified']) if (prev[k] !== undefined) item[k] = prev[k];
+          s.buyers.set(userId, item);
+          return;
+        }
+        if (!info && preMsgs && msgs.some(m => m.images && m.images.length)) {
           const r = await ocrAddressFromImages(pageData, msgs, (i, n) => { job.message = 'กำลังอ่านที่อยู่จากรูปของ ' + (c.name || userId) + ' (รูป ' + i + '/' + n + ')'; });
           if (r && r.info) { info = r.info; fromImage = true; }
           else if (r) item.note = 'อ่านรูปในแชท ' + r.tried + ' รูปแล้ว ยังไม่พบที่อยู่' + (r.error ? ' (' + String(r.error).slice(0, 80) + ')' : '');
@@ -9277,6 +9307,7 @@ async function runBuyersJob(pageData, s, matched) {
         if (prev[k] !== undefined) item[k] = prev[k];
       }
     }
+    if (preMsgs) s.buyers.delete(userId); // ที่อยู่จากรูป -> ย้ายไปท้ายรายการ
     s.buyers.set(userId, item);
     job.done++;
   };
@@ -9291,6 +9322,20 @@ async function runBuyersJob(pageData, s, matched) {
     }
   };
   await Promise.all(Array.from({ length: Math.min(4, list.length) }, worker));
+
+  // 🖼️ รอบท้าย: อ่านที่อยู่จากรูป เฉพาะคนที่หาจากข้อความไม่เจอ (ทีละคน · เซิร์ฟเวอร์ OCR อ่านได้ทีละรูป)
+  // หลายเซิร์ฟเวอร์ = อ่านพร้อมกันหลายคน (1 คนต่อ 1 เซิร์ฟเวอร์)
+  let ocrIdx = 0, ocrDone = 0;
+  const ocrWorker = async () => {
+    while (!job.shouldStop && ocrIdx < ocrDeferred.length) {
+      const d = ocrDeferred[ocrIdx++];
+      job.message = 'อ่านที่อยู่จากรูป ' + (ocrDone + 1) + '/' + ocrDeferred.length + ' คน' + (addrOcrN > 1 ? ' (พร้อมกัน ' + addrOcrN + ' เซิร์ฟเวอร์)' : '');
+      try { await processOne(d.entry, d.msgs); } catch (e) { console.error('❌ [Buyers Job OCR]', e.message); job.done++; }
+      ocrDone++;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, addrOcrN), ocrDeferred.length) }, ocrWorker));
+  if (job.shouldStop) for (const d of ocrDeferred) { const it = s.buyers.get(d.entry[0]); if (it && it.status === 'ocrwait') { it.status = 'notfound'; it.note = 'หยุดก่อนอ่านที่อยู่จากรูป'; } }
 
   job.running = false;
   job.message = job.shouldStop ? 'หยุดการค้นหาแล้ว' : ('เสร็จสิ้น: มีที่อยู่ ' + job.found + ' จาก ' + job.total + ' คน');
