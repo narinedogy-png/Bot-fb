@@ -2320,12 +2320,30 @@ function pickAddrOcrServer(list) {
   for (const sv of list) { const w = (addrOcrQueues.get(sv.base) || {}).waiting || 0; if (w < bw) { bw = w; best = sv; } }
   return best;
 }
+// 🖼️ ตรวจคุณภาพที่อยู่ที่อ่านจากรูป: อ่านไม่ชัด -> ไม่ใส่ที่อยู่ให้ (เว้นว่าง ให้แอดมินพิมพ์เอง)
+// เช่น "| i 5 สมเด็จพระเจ้าตากสิน 2 [|" · ชื่อ "คุณ' วย์โจเวภัย" · เบอร์ "0816270|65"
+const OCR_ADDR_MIN_CONF = Number(process.env.OCR_ADDR_MIN_CONF || 55); // ความมั่นใจขั้นต่ำ (%)
+function ocrAddrQuality(info, text, conf) {
+  const why = [];
+  const name = String((info && info.recipientName) || ''), addr = String((info && info.address) || ''), phone = String((info && info.phone) || '');
+  const both = addr + ' ' + name;
+  if (conf > 0 && conf < OCR_ADDR_MIN_CONF) why.push('ความมั่นใจต่ำ ' + Math.round(conf) + '%');
+  if (/[|\[\]{}<>\\^_~`]/.test(both)) why.push('มีตัวอักษรแปลกปน');
+  // ตัวอังกฤษโดดๆ หรือติดกับตัวไทย (ยกเว้นชื่ออาคาร/ห้อง เช่น อาคาร B, ห้อง A12)
+  const noBld = both.replace(/(อาคาร|ตึก|ห้อง|ชั้น|โซน|ล็อก|บล็อก|เลขที่|block|building|room|zone|unit)\s*[A-Za-z](?=[\d\s\-\/]|$)/gi, ' ');
+  if (/(^|[\s\d,.])[A-Za-z](?=$|[\s\d,.])|[ก-๙][A-Za-z]|[A-Za-z][ก-๙]/.test(noBld)) why.push('มีตัวอักษรอังกฤษปน');
+  if (/['"“”‘’´]/.test(name)) why.push('ชื่ออ่านไม่ชัด');
+  // ในรูปมีตัวเลขคล้ายเบอร์โทร แต่อ่านเป็นเบอร์ไม่ได้
+  if (!phone && (String(text || '').match(/0[\d\s|.\-lI!]{8,14}/g) || []).some(x => x.replace(/\D/g, '').length >= 8)) why.push('เบอร์โทรอ่านไม่ชัด');
+  return { ok: !why.length, why };
+}
+
 async function ocrAddressFromImages(pageData, customerMsgs, onMsg) {
   const servers = addrOcrServers(pageData);
   if (!servers.length) return null;
   const imgs = [];
   for (const m of customerMsgs.slice().sort((a, b) => (b.time || 0) - (a.time || 0))) for (const u of (m.images || [])) imgs.push({ url: u, time: m.time });
-  let tried = 0, lastErr = '';
+  let tried = 0, lastErr = '', unclear = null;
   for (const im of imgs.slice(0, 5)) {
     tried++;
     if (onMsg) onMsg(tried, Math.min(5, imgs.length));
@@ -2352,10 +2370,17 @@ async function ocrAddressFromImages(pageData, customerMsgs, onMsg) {
       const text = String(out.text || '').replace(/\r/g, '');
       if (!text.trim() || /ไม่พบข้อความในรูป/.test(text)) continue;
       const info = extractAddressInfo([{ text, time: im.time }]);
-      if (info) return { info, text, tried, time: im.time || 0 };
+      if (info) {
+        const conf = Number(out.confidence) || 0;
+        const q = ocrAddrQuality(info, text, conf);
+        if (q.ok) return { info, text, tried, time: im.time || 0, conf };
+        // อ่านไม่ชัด -> ไม่ใช้ (ลองรูปอื่นต่อ เผื่อมีรูปที่ชัดกว่า)
+        if (!unclear) unclear = { why: q.why, conf, time: im.time || 0 };
+        console.log('🖼️ [Address OCR] รูปที่อยู่อ่านไม่ชัด ไม่ใส่ที่อยู่ให้: ' + q.why.join(', '));
+      }
     } catch (e) { lastErr = e.message; }
   }
-  return imgs.length ? { info: null, tried, error: lastErr } : null;
+  return imgs.length ? { info: null, tried, error: lastErr, unclear } : null;
 }
 
 // =====================================================================
@@ -2391,7 +2416,7 @@ function saveImgAddr(pageData, item, imgTime) {
   book[key] = {
     psid: item.psid || '', uid: item.userId || '', fbName: item.fbName || '',
     recipientName: item.recipientName || '', address: item.address || '', postcode: item.postcode || '', phone: item.phone || '',
-    raw: String(item.raw || '').slice(0, 1500), imgTime: imgTime || now, savedAt: now, edited: false
+    raw: String(item.raw || '').slice(0, 1500), imgTime: imgTime || now, savedAt: now, edited: false, conf: item.ocrConf || 0
   };
   const keys = Object.keys(book);
   if (keys.length > IMG_ADDR_BOOK_MAX) {
@@ -2869,6 +2894,14 @@ function wordIsTambon(w, r) {
   const parts = [r.an, r.pn].filter(Boolean).sort((a, b) => b.length - a.length).reduce((x, n) => x.split(n).join(' '), w).split(/[\s|]+/).filter(Boolean);
   return parts.some(p => p === r.dn || p === 'บ้าน' + r.dn || p === 'หมู่บ้าน' + r.dn);
 }
+// 🔊 เทียบชื่อแบบ "ออกเสียงเหมือนกัน": ตัดวรรณยุกต์ + รวมพยัญชนะเสียงเดียวกัน
+// (ส/ซ/ศ/ษ · ค/ข/ฆ · ท/ถ/ธ/ฑ/ฒ/ฐ · พ/ผ/ภ · ฟ/ฝ · ช/ฉ/ฌ · น/ณ · ย/ญ · ล/ฬ · ด/ฎ · ต/ฏ · ห/ฮ)
+// ลูกค้ามักสะกดผิดแบบนี้ เช่น "วังส้าน" = ต.วังซ่าน (อ่านออกเสียงเหมือนกัน)
+const TH_FOLD = { 'ซ': 'ส', 'ศ': 'ส', 'ษ': 'ส', 'ข': 'ค', 'ฃ': 'ค', 'ฅ': 'ค', 'ฆ': 'ค', 'ถ': 'ท', 'ธ': 'ท', 'ฑ': 'ท', 'ฒ': 'ท', 'ฐ': 'ท',
+  'ผ': 'พ', 'ภ': 'พ', 'ฝ': 'ฟ', 'ฉ': 'ช', 'ฌ': 'ช', 'ณ': 'น', 'ญ': 'ย', 'ฬ': 'ล', 'ฎ': 'ด', 'ฏ': 'ต', 'ฮ': 'ห' };
+function thFold(x) {
+  return compactTh(x).replace(/[\u0E47-\u0E4E]/g, '').replace(/[ซศษขฃฅฆถธฑฒฐผภฝฉฌณญฬฎฏฮ]/g, c => TH_FOLD[c]);
+}
 function levDist(a, b) {
   a = String(a); b = String(b);
   const m = a.length, n = b.length;
@@ -3068,11 +3101,18 @@ function smartThaiAddress(text, postcode) {
     // ไม่พบชื่อตำบลตรงๆ: ลองหาคำที่คล้ายชื่อตำบลในรหัสไปรษณีย์เดียวกัน (พิมพ์ผิดเล็กน้อย)
     if ((!best || !best._dHit || best._dWeak) && zip && thaiAddrByZip.has(zip)) {
       const words = raw.replace(/(ตำบล|แขวง|อำเภอ|เขต|จังหวัด|ต\.|อ\.|จ\.)/g, ' ').split(/[\s,]+/).filter(w => w && !/\d/.test(w)).map(compactTh);
+      // ลูกค้าเขียนชื่ออำเภอไว้ (รหัส ปณ. ที่ครอบหลายอำเภอ) -> เดาเฉพาะตำบลในอำเภอนั้น ไม่เปลี่ยนอำเภอที่ลูกค้าเขียน
+      // (เดิม: "ตำบลวังส้าน อำเภอแม่วงก์ 60150" ได้ ต.วังม้า อ.ลาดยาว)
+      const zrows = thaiAddrByZip.get(zip);
+      let pool = zrows.filter(r => hay.includes(r.an));
+      if (!pool.length && hay.includes('เมือง')) pool = zrows.filter(r => r.an.startsWith('เมือง'));
+      if (!pool.length) pool = zrows;
       let fz = null, fzSim = 0;
-      for (const r of thaiAddrByZip.get(zip)) {
+      for (const r of pool) {
         if (r.dn === r.an) continue;
+        const rf = thFold(r.dn);
         for (const w of words) {
-          const sim = similarity(w, r.dn);
+          const sim = Math.max(similarity(w, r.dn), similarity(thFold(w), rf)); // สะกดต่างแต่ออกเสียงเหมือนกัน
           if (sim > fzSim) { fz = r; fzSim = sim; }
         }
       }
@@ -3227,10 +3267,16 @@ function sureTambonFromText(text, zip) {
     const ex = one(rows.filter(r => r.dn === md));
     if (ex) return ex;
     if (md.length < 3) return null;
-    // พิมพ์ผิด 1 ตัว · สะกดสระ/วรรณยุกต์ต่าง · ไม่ได้พิมพ์คำว่า "ถนน" หน้าชื่อแขวง (เช่น แขวงนครไชยศรี = แขวงถนนนครไชยศรี)
-    const ms = skel(md);
-    return one(rows.filter(r => lev(md, r.dn) <= 1
-      || (ms.length >= 4 && (ms === skel(r.dn) || (/^ถนน/.test(r.dn) && !/^ถนน/.test(md) && ms === skel(r.dn.replace(/^ถนน/, '')))))));
+    // ลูกค้าเขียน อ./เขต ที่มีในรหัส ปณ. นี้ -> เดาเฉพาะตำบลในอำเภอนั้น
+    const mc = compactTh(String(marked.city || '').replace(/^(อำเภอ|เขต|อ\.)/, ''));
+    const inAmp = mc ? rows.filter(r => r.an === mc || r.an === 'เมือง' + mc || (mc === 'เมือง' && r.an.startsWith('เมือง'))) : [];
+    const pool = inAmp.length ? inAmp : rows;
+    // พิมพ์ผิด 1 ตัว · สะกดสระ/วรรณยุกต์ต่าง · ออกเสียงเหมือนกัน (เช่น วังส้าน = วังซ่าน)
+    // · ไม่ได้พิมพ์คำว่า "ถนน" หน้าชื่อแขวง (เช่น แขวงนครไชยศรี = แขวงถนนนครไชยศรี)
+    const ms = skel(md), mf = thFold(md);
+    return one(pool.filter(r => lev(md, r.dn) <= 1
+      || (ms.length >= 4 && (ms === skel(r.dn) || (/^ถนน/.test(r.dn) && !/^ถนน/.test(md) && ms === skel(r.dn.replace(/^ถนน/, '')))))
+      || (mf.length >= 4 && lev(mf, thFold(r.dn)) <= 1)));
   }
 
   // 2) ไม่ได้เขียน ต./แขวง: ตัดชื่ออำเภอ/จังหวัดออก (กันตำบลชื่อซ้ำกับจังหวัด เช่น ต.นครนายก) แล้วหาชื่อตำบลที่เหลือ ต้องเจอชื่อเดียว
@@ -3268,7 +3314,7 @@ let thaiNameNoTone = null; // ชื่อตำบล/อำเภอทั้�
 function typoTambonFromText(raw, rows, strip, lev) {
   const firstDigit = houseNoStart(raw);
   if (firstDigit < 0) return null;
-  const noTone = (x) => String(x || '').replace(/[\u0E47-\u0E4E]/g, '');
+  const noTone = thFold; // ไม่นับวรรณยุกต์ + พยัญชนะที่ออกเสียงเหมือนกัน
   if (!thaiNameNoTone || thaiNameNoTone.db !== thaiAddrDb) {
     thaiNameNoTone = new Set(thaiAddrDb.flatMap(r => [noTone(r.dn), noTone(r.an)]));
     thaiNameNoTone.db = thaiAddrDb;
@@ -3288,15 +3334,17 @@ function typoTambonFromText(raw, rows, strip, lev) {
     if (w.length < 5 || /\d/.test(w)) continue;
     if (stripT.some(n => lev(w, n) <= 1)) continue; // ชื่ออำเภอ/จังหวัด (อาจพิมพ์ผิด)
     if (thaiNameNoTone.has(w) && !uniq.some(r => noTone(r.dn) === w)) continue; // เป็นชื่อสถานที่จริงที่อื่น (เช่น ชื่อหมู่บ้าน) ไม่ใช่พิมพ์ผิด
-    let hit = null, close = 0;
+    // ตำบลที่ใกล้ที่สุดต้องห่าง ≤ 1 ตัว และชื่ออื่นต้องห่างกว่าอย่างน้อย 2 ตัว
+    // (ออกเสียงตรงกันเป๊ะ เช่น หณองบัว = หนองบัว -> ชื่ออื่นห่าง 2 ตัวได้ · พิมพ์ผิด 1 ตัว -> ชื่ออื่นต้องห่าง 3 ตัวขึ้นไป)
+    const ds = [];
     for (const r of uniq) {
       const dt = noTone(r.dn);
-      if (Math.abs(dt.length - w.length) > 2) continue;
-      const dist = lev(w, dt);
-      if (dist <= 2) close++;
-      if (dist <= 1 && dt.length >= 5) hit = r;
+      if (Math.abs(dt.length - w.length) > 3) continue;
+      ds.push({ r, dist: lev(w, dt), len: dt.length });
     }
-    if (hit && close === 1) found.set(hit.d + '|' + hit.a, hit);
+    ds.sort((a, b) => a.dist - b.dist);
+    const top = ds[0];
+    if (top && top.dist <= 1 && top.len >= 5 && !ds.slice(1).some(x => x.dist <= top.dist + 1)) found.set(top.r.d + '|' + top.r.a, top.r);
   }
   return found.size === 1 ? Array.from(found.values())[0] : null;
 }
@@ -6965,6 +7013,7 @@ app.get('/', (req, res) => {
             found: ['พบที่อยู่', 'bg-emerald-100 text-emerald-700'],
             manual: ['แก้ไขเองแล้ว', 'bg-blue-100 text-blue-700'],
             notfound: ['ไม่พบที่อยู่ในแชท', 'bg-amber-100 text-amber-700'],
+            unclear: ['อ่านรูปไม่ชัด', 'bg-amber-100 text-amber-700'],
             nochat: ['ไม่พบแชท', 'bg-rose-100 text-rose-700'],
             error: ['ผิดพลาด', 'bg-rose-100 text-rose-700'],
             pending: ['รอค้นหา', 'bg-slate-200 text-slate-600']
@@ -9646,15 +9695,22 @@ async function runBuyersJob(pageData, s, matched) {
         let info = extractAddressInfo(msgs);
         // 🖼️ หาที่อยู่จากข้อความไม่เจอ -> ลองอ่านจากรูปที่ลูกค้าส่ง (ถ้าตั้งเซิร์ฟเวอร์ OCR ที่อยู่ไว้)
         // 💾 เคยอ่านที่อยู่จากรูปของลูกค้าคนนี้ไว้แล้ว -> อ่านเฉพาะรูปที่ส่งมาทีหลัง ไม่เจอที่อยู่ใหม่ = ใช้ที่อยู่ที่บันทึกไว้
-        let fromImage = false, imgTime = 0, fromBook = null;
+        let fromImage = false, imgTime = 0, fromBook = null, ocrConf = 0, unclear = null;
         if (!info) {
-          const saved = findImgAddr(pageData, item.psid, userId);
+          let saved = findImgAddr(pageData, item.psid, userId);
+          // ที่อยู่ที่บันทึกไว้ก่อนมีระบบตรวจความชัด แล้วอ่านไม่ชัด (แอดมินยังไม่ได้แก้) -> ทิ้ง ไม่ใช้
+          if (saved && !saved.edited) {
+            const q = ocrAddrQuality(saved, saved.raw, saved.conf || 0);
+            if (!q.ok) { delete getImgAddrBook(pageData)[String(item.psid || userId)]; unclear = { why: q.why, conf: saved.conf || 0 }; saved = null; }
+          }
           const after = saved ? Math.max(saved.imgTime || 0, saved.checkedUntil || 0) : 0;
           const ocrMsgs = after ? msgs.filter(m => (m.time || 0) > after) : msgs;
           const imgCount = ocrMsgs.reduce((n, m) => n + ((m.images && m.images.length) || 0), 0);
           if (imgCount) {
             const r = await ocrAddressFromImages(pageData, ocrMsgs, (i, n) => { job.message = 'กำลังอ่านที่อยู่จากรูปของ ' + (c.name || userId) + ' (รูป ' + i + '/' + n + ')'; });
-            if (r && r.info) { info = r.info; fromImage = true; imgTime = r.time || 0; }
+            if (r && r.info) { info = r.info; fromImage = true; imgTime = r.time || 0; ocrConf = r.conf || 0; }
+            else if (r && r.unclear && !saved) unclear = r.unclear; // รูปที่อยู่อ่านไม่ชัด -> เว้นว่าง
+            else if (r && r.unclear && saved) item.note = '⚠️ ลูกค้าส่งรูปที่อยู่มาใหม่ แต่อ่านไม่ชัด (' + r.unclear.why.join(', ') + ') · ใช้ที่อยู่ที่บันทึกไว้แทน โปรดตรวจว่าที่อยู่เปลี่ยนหรือไม่';
             else if (r && saved) {
               // อ่านรูปใหม่ครบทุกรูปแล้วไม่มีที่อยู่ -> รอบหน้าไม่ต้องอ่านรูปชุดนี้ซ้ำ
               if (!r.error && r.tried >= imgCount) saved.checkedUntil = Math.max(...ocrMsgs.filter(m => m.images && m.images.length).map(m => m.time || 0));
@@ -9666,6 +9722,7 @@ async function runBuyersJob(pageData, s, matched) {
             fromBook = saved;
           }
         }
+        const newImgNote = fromBook && item.note && item.note.startsWith('⚠️ ลูกค้าส่งรูปที่อยู่มาใหม่') ? item.note : '';
         if (info) {
           Object.assign(item, info);
           if (fromImage || (fromBook && !fromBook.edited)) item.addrFromImage = true;
@@ -9678,7 +9735,7 @@ async function runBuyersJob(pageData, s, matched) {
             item.addrGuess = !!fixed.guess;
             if (fixed.source !== 'marker') item.note = 'ระบบจัดรูปแบบที่อยู่ให้แล้ว';
           }
-          if (fromImage) item.note = '🖼️ อ่านที่อยู่จากรูปที่ลูกค้าส่ง (OCR) กรุณาตรวจชื่อ/ที่อยู่/เบอร์อีกครั้ง' + (item.note ? ' · ' + item.note : '');
+          if (fromImage) { item.ocrConf = ocrConf; item.note = '🖼️ อ่านที่อยู่จากรูปที่ลูกค้าส่ง (OCR' + (ocrConf ? ' ความมั่นใจ ' + Math.round(ocrConf) + '%' : '') + ') กรุณาตรวจชื่อ/ที่อยู่/เบอร์อีกครั้ง' + (item.note ? ' · ' + item.note : ''); }
           delete item.autoLoc;
           autoPickLocation(item);
           if (fromImage) {
@@ -9699,10 +9756,15 @@ async function runBuyersJob(pageData, s, matched) {
             if (fromBook.edited && checkAddressAgainstZip(item.address, item.postcode).status === 'ok') item.addrGuess = false;
             const d = thDate(fromBook.imgTime || fromBook.savedAt);
             item.note = '💾 ใช้ที่อยู่ที่บันทึกไว้จากรูป' + (d ? ' (ลูกค้าส่งเมื่อ ' + d + ')' : '') + (fromBook.edited ? ' · แอดมินแก้ไขแล้ว' : ' · กรุณาตรวจชื่อ/ที่อยู่/เบอร์อีกครั้ง');
+            if (newImgNote) { item.note = newImgNote; item.addrFromImage = true; item.addrGuess = item.addrGuess || false; }
           }
           if (!item.recipientName) item.recipientName = item.fbName;
           item.status = 'found';
           job.found++;
+        } else if (unclear) {
+          // 🖼️ มีรูปที่อยู่ แต่อ่านไม่ชัด -> เว้นว่าง ไม่เดาให้
+          item.status = 'unclear';
+          item.note = '🖼️ พบรูปที่อยู่ แต่อ่านไม่ชัด (' + unclear.why.join(', ') + ') จึงไม่ใส่ที่อยู่ให้ · กรุณาดูรูปในแชทแล้วพิมพ์ที่อยู่เอง';
         } else {
           item.status = msgs.length ? 'notfound' : 'nochat';
           if (!item.note) item.note = msgs.length ? 'ยังไม่พบข้อความที่เป็นที่อยู่' : 'ไม่พบข้อความในแชท';
