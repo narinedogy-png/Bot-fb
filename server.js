@@ -858,9 +858,116 @@ const dbDec = (b64) => JSON.parse(zlib.gunzipSync(Buffer.from(b64, 'base64')).to
 const dbKeyPart = (x) => encodeURIComponent(String(x));
 
 // ข้อมูลชั่วคราวที่ไม่ต้องบันทึก (สร้างใหม่ได้เอง)
-const PAGE_TRANSIENT = new Set(['liveSessions', 'inboxLog', 'seenComments', 'labelGroups', 'labelIds', 'labelsLoaded', 'fbPause', 'imgAddrBook']);
+const PAGE_TRANSIENT = new Set(['liveSessions', 'inboxLog', 'seenComments', 'labelGroups', 'labelIds', 'labelsLoaded', 'fbPause', 'imgAddrBook', 'slipAttempts']);
 
 // แบ่งข้อมูลเป็นส่วน ๆ: บัญชี / เพจ / แชท / ไลฟ์แต่ละ session -> บันทึกเฉพาะส่วนที่เปลี่ยน
+// =====================================================================
+// 📜 ประวัติตรวจสลิป: เก็บ 7 วัน สูงสุด 1,500 รายการ (รูปที่ไม่ใช่สลิปเก็บแค่ 100 รายการล่าสุด)
+// =====================================================================
+const SLIP_HIST_DAYS = 7, SLIP_HIST_MAX = 1500, SLIP_HIST_NOTSLIP_MAX = 100;
+function slipDayKey(t) { return new Date((t || 0) + 7 * 3600000).toISOString().slice(0, 10).replace(/-/g, ''); } // วันที่ตามเวลาไทย
+function trimSlipAttempts(pd) {
+  const arr = pd && pd.slipAttempts;
+  if (!Array.isArray(arr)) return;
+  const cutoff = Date.now() - SLIP_HIST_DAYS * 86400000;
+  let notslip = 0;
+  const kept = [];
+  for (const a of arr) { // ใหม่ -> เก่า
+    if (!a || (a.time || 0) < cutoff) continue;
+    if (a.result === 'notslip' && ++notslip > SLIP_HIST_NOTSLIP_MAX) continue;
+    kept.push(a);
+    if (kept.length >= SLIP_HIST_MAX) break;
+  }
+  if (kept.length !== arr.length) pd.slipAttempts = kept;
+}
+
+// =====================================================================
+// 🖼️ เก็บรูปสลิปไว้ใน Upstash: ย่อรูปก่อน (กว้าง 800px · WebP) · เก็บ 7 วัน (ลบอัตโนมัติ)
+// · ไม่เกิน 1,500 รูป / 80 MB เกินแล้วลบรูปเก่าสุดก่อน
+// รูปแยกเป็นกุญแจของตัวเอง บันทึกครั้งเดียว (ไม่อยู่ในรอบบันทึกทุก 15 วิ) · ดึงจาก Upstash เฉพาะตอนกดดูรูป
+// =====================================================================
+let sharpLib = null;
+try { sharpLib = require('sharp'); sharpLib.cache(false); sharpLib.concurrency(1); }
+catch (e) { sharpLib = null; console.log('ℹ️ [Slip Image] ไม่พบแพ็กเกจ sharp — เก็บรูปสลิปขนาดเดิม (ไม่ย่อ) ถ้าไม่ใหญ่เกิน 250 KB'); }
+const SLIP_IMG_DAYS = 7, SLIP_IMG_MAX = 1500, SLIP_IMG_MAX_BYTES = 80 * 1024 * 1024;
+const SLIP_IMG_IDX = DB_PREFIX + 'slipimg-idx';
+const slipImgIndex = []; // [{ k, t, n }] เก่า -> ใหม่ (n = ขนาดที่เก็บจริง)
+let slipImgIndexP = null;
+function loadSlipImgIndex() {
+  if (!DB_ENABLED) return Promise.resolve();
+  return slipImgIndexP || (slipImgIndexP = redisPipeline([['ZRANGE', SLIP_IMG_IDX, '0', '-1', 'WITHSCORES']]).then(([flat]) => {
+    const arr = Array.isArray(flat) ? flat : [];
+    slipImgIndex.length = 0;
+    for (let i = 0; i + 1 < arr.length; i += 2) {
+      const m = String(arr[i]), cut = m.lastIndexOf('|');
+      slipImgIndex.push({ k: m.slice(0, cut), n: Number(m.slice(cut + 1)) || 0, t: Number(arr[i + 1]) || 0 });
+    }
+    slipImgIndex.sort((a, b) => a.t - b.t);
+  }).catch(e => { slipImgIndexP = null; console.error('⚠️ [Slip Image] โหลดรายการรูปไม่สำเร็จ:', e.message); }));
+}
+function slipImgKeyFor(pageId, url) {
+  return DB_PREFIX + 'slipimg:' + dbKeyPart(pageId) + ':' + crypto.createHash('sha1').update(String(url)).digest('hex').slice(0, 20);
+}
+function imgType(buf) {
+  if (!buf || buf.length < 4) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50) return 'image/png';
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF') return 'image/webp';
+  return 'image/jpeg';
+}
+async function shrinkSlipImage(buf) {
+  if (sharpLib) {
+    try { return await sharpLib(buf).rotate().resize({ width: 800, withoutEnlargement: true }).webp({ quality: 62 }).toBuffer(); }
+    catch (e) { console.error('⚠️ [Slip Image] ย่อรูปไม่สำเร็จ:', e.message); }
+  }
+  return buf.length <= 250 * 1024 ? buf : null; // ไม่มี sharp: เก็บรูปเดิมเฉพาะรูปไม่ใหญ่
+}
+function slipImgStats() {
+  const live = slipImgIndex.filter(x => x.t >= Date.now() - SLIP_IMG_DAYS * 86400000); // รูปที่หมดอายุ Upstash ลบให้แล้ว
+  return { enabled: DB_ENABLED, shrink: !!sharpLib, days: SLIP_IMG_DAYS, count: live.length,
+    bytes: live.reduce((s, x) => s + x.n, 0), maxBytes: SLIP_IMG_MAX_BYTES, max: SLIP_IMG_MAX };
+}
+// ดาวน์โหลดรูปจาก Facebook -> ย่อ -> เก็บ (รูปเดิมที่เก็บแล้ว ไม่เก็บซ้ำ) · คืนค่า key ที่เก็บ หรือ '' ถ้าไม่สำเร็จ
+async function storeSlipImage(pageId, url) {
+  if (!DB_ENABLED || !url) return '';
+  await loadSlipImgIndex();
+  const k = slipImgKeyFor(pageId, url);
+  if (slipImgIndex.some(x => x.k === k)) return k;
+  let buf;
+  try { buf = Buffer.from((await axios.get(url, { responseType: 'arraybuffer', timeout: 20000, maxContentLength: 10 * 1024 * 1024 })).data); }
+  catch (e) { return ''; }
+  const small = await shrinkSlipImage(buf);
+  if (!small) return '';
+  const b64 = small.toString('base64');
+  const now = Date.now();
+  const cmds = [['SET', k, b64, 'EX', String(SLIP_IMG_DAYS * 86400)], ['ZADD', SLIP_IMG_IDX, String(now), k + '|' + b64.length]];
+  const rec = { k, t: now, n: b64.length };
+  slipImgIndex.push(rec);
+  // ลบรายการที่หมดอายุ (รูปถูก Upstash ลบเองแล้ว) + เกินเพดาน -> ลบรูปเก่าสุดก่อน
+  const cutoff = now - SLIP_IMG_DAYS * 86400000;
+  cmds.push(['ZREMRANGEBYSCORE', SLIP_IMG_IDX, '-inf', String(cutoff)]);
+  while (slipImgIndex.length && slipImgIndex[0].t < cutoff) slipImgIndex.shift();
+  let total = slipImgIndex.reduce((sum, x) => sum + x.n, 0);
+  while (slipImgIndex.length > 1 && (slipImgIndex.length > SLIP_IMG_MAX || total > SLIP_IMG_MAX_BYTES)) {
+    const o = slipImgIndex.shift();
+    total -= o.n;
+    cmds.push(['DEL', o.k], ['ZREM', SLIP_IMG_IDX, o.k + '|' + o.n]);
+  }
+  try {
+    await redisPipeline(cmds);
+    console.log('🖼️ [Slip Image] เก็บรูปสลิป ' + Math.round(buf.length / 1024) + ' KB -> ' + Math.round(small.length / 1024) + ' KB (มีทั้งหมด ' + slipImgIndex.length + ' รูป)');
+    return k;
+  } catch (e) {
+    const i = slipImgIndex.indexOf(rec); if (i >= 0) slipImgIndex.splice(i, 1);
+    console.error('⚠️ [Slip Image] เก็บรูปไม่สำเร็จ:', e.response?.data?.error || e.message);
+    return '';
+  }
+}
+async function readSlipImage(k) {
+  if (!DB_ENABLED || !k) return null;
+  try { const [v] = await redisPipeline([['GET', k]]); return v ? Buffer.from(v, 'base64') : null; }
+  catch (e) { return null; }
+}
+
 function buildDbParts(includeInbox) {
   const parts = new Map();
   parts.set('sessions', sessions);
@@ -878,6 +985,10 @@ function buildDbParts(includeInbox) {
       for (const [sid, sess] of Object.entries(pd.liveSessions || {})) parts.set('live:' + pk + ':' + dbKeyPart(sid), sess);
       // 💾 ที่อยู่ลูกค้าที่อ่านจากรูป (บันทึกเฉพาะตอนมีการเปลี่ยนแปลง)
       parts.set('addrbook:' + pk, pd.imgAddrBook || {});
+      // 📜 ประวัติตรวจสลิป: แยกเป็นวัน (วันเก่าไม่เปลี่ยน = ไม่ต้องส่งซ้ำ ประหยัด Bandwidth)
+      const byDay = new Map();
+      for (const a of (pd.slipAttempts || [])) { const d = slipDayKey(a.time); if (!byDay.has(d)) byDay.set(d, []); byDay.get(d).push(a); }
+      for (const [d, arr] of byDay) parts.set('slipatt:' + pk + ':' + d, arr);
       if (includeInbox) {
         // แชทลูกค้า: เก็บ 30 ข้อความล่าสุด ของคนที่ทักมาใน 14 วัน (สูงสุด 8,000 คน)
         const inbox = [];
@@ -983,6 +1094,14 @@ async function loadDb() {
       pd.inboxLog = inbox instanceof Map ? inbox : new Map();
       const book = val('addrbook:' + pk);
       pd.imgAddrBook = book && typeof book === 'object' && !(book instanceof Map) ? book : {};
+      // 📜 ประวัติตรวจสลิป (แยกเป็นวัน) + ของเดิมที่เคยอยู่ในข้อมูลเพจ (ก่อนอัปเดต)
+      const att = Array.isArray(pd.slipAttempts) ? pd.slipAttempts.slice() : [];
+      const attPre = 'slipatt:' + pk + ':';
+      for (const k2 of keys) if (k2.startsWith(attPre)) { const v = val(k2); if (Array.isArray(v)) att.push(...v); }
+      const seenAtt = new Set();
+      pd.slipAttempts = att.filter(a => { const id = a && (a.id || (a.time + '|' + a.senderId)); if (!a || seenAtt.has(id)) return false; seenAtt.add(id); return true; })
+        .sort((x, y) => (y.time || 0) - (x.time || 0));
+      trimSlipAttempts(pd);
       if (pd.broadcastStatus && pd.broadcastStatus.isBroadcasting) {
         pd.broadcastStatus.isBroadcasting = false;
         pd.broadcastStatus.statusMessage = '⏹️ หยุด เพราะเซิร์ฟเวอร์รีสตาร์ท';
@@ -1072,6 +1191,8 @@ async function mergeRemoteMoneyData(tag) {
       for (const [pid, pd] of Object.entries(u.pages || {})) {
         const pk = uk + ':' + dbKeyPart(pid);
         targets.push(['page:' + pk, pd]);
+        // ประวัติตรวจสลิปของวันนี้/เมื่อวาน (แยกเป็นวัน)
+        targets.push(['slipatt:' + pk + ':' + slipDayKey(Date.now()), pd], ['slipatt:' + pk + ':' + slipDayKey(Date.now() - 86400000), pd]);
         // เฉพาะไลฟ์ที่ยังเปิด หรือเพิ่งปิดไม่เกิน 2 วัน (ไลฟ์เก่าไม่มีสลิปใหม่ ไม่ต้องดึงมาให้เปลือง)
         for (const [sid, ls] of Object.entries(pd.liveSessions || {})) {
           if (ls && (ls.status === 'active' || !ls.endedAt || Date.now() - ls.endedAt < 2 * 86400000)) targets.push(['live:' + pk + ':' + dbKeyPart(sid), ls]);
@@ -1086,10 +1207,19 @@ async function mergeRemoteMoneyData(tag) {
         if (!vals[j]) return;
         let remote; try { remote = dbDec(vals[j]); } catch (e) { return; }
         if (!remote) return;
+        if (k.startsWith('slipatt:')) {
+          if (!Array.isArray(remote)) return;
+          if (!Array.isArray(local.slipAttempts)) local.slipAttempts = [];
+          const pk2 = k.slice(8, k.lastIndexOf(':'));
+          const a2 = mergeRecent('page:' + pk2 + ':a', local.slipAttempts, remote, x => x.id || (x.time + '|' + x.senderId), since);
+          if (a2.length) { local.slipAttempts.sort((x, y) => (y.time || 0) - (x.time || 0)); trimSlipAttempts(local); }
+          added += a2.length;
+          return;
+        }
         if (k.startsWith('page:')) {
           if (!Array.isArray(local.slipAttempts)) local.slipAttempts = [];
           const a = mergeRecent(k + ':a', local.slipAttempts, remote.slipAttempts, x => x.id || (x.time + '|' + x.senderId), since);
-          if (a.length) { local.slipAttempts.sort((x, y) => (y.time || 0) - (x.time || 0)); if (local.slipAttempts.length > 50) local.slipAttempts.length = 50; }
+          if (a.length) { local.slipAttempts.sort((x, y) => (y.time || 0) - (x.time || 0)); trimSlipAttempts(local); }
           if (!Array.isArray(local.slipLog)) local.slipLog = [];
           const b = mergeRecent(k + ':l', local.slipLog, remote.slipLog, x => x.transRef + '|' + x.senderId, since);
           if (b.length) local.slipLog.sort((x, y) => (x.time || 0) - (y.time || 0));
@@ -4076,13 +4206,15 @@ app.get('/', (req, res) => {
                 <div id="tab-sliphistory" class="space-y-6 hidden">
                     <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
                         <h3 class="text-base font-bold text-slate-800">📜 ประวัติการตรวจสลิปล่าสุด <span class="font-normal text-xs text-slate-500">(ดูสาเหตุที่สลิปไม่ผ่าน)</span></h3>
-                        <p class="text-xs text-slate-500 mt-1">อัปเดตอัตโนมัติทุก 20 วินาทีขณะเปิดหน้านี้</p>
+                        <p class="text-xs text-slate-500 mt-1">อัปเดตอัตโนมัติทุก 20 วินาทีขณะเปิดหน้านี้ · เก็บประวัติย้อนหลัง 7 วัน</p>
+                        <p id="slip-img-store-info" class="text-xs text-slate-500 mt-0.5"></p>
                         <div class="mt-3 overflow-auto max-h-[75vh]">
                                 <div class="flex justify-end mb-2"><button type="button" onclick="loadSlipStatus()" class="px-3 py-1 text-xs font-medium bg-white border border-slate-300 rounded-lg hover:bg-slate-100">🔄 รีเฟรช</button></div>
                                 <table class="w-full text-xs">
                                     <thead class="text-left text-slate-500 border-b border-slate-200"><tr><th class="py-1.5 pr-2">เวลา</th><th class="py-1.5 pr-2">ชื่อเฟส</th><th class="py-1.5 pr-2">ผล</th><th class="py-1.5 pr-2 text-right">ยอด</th><th class="py-1.5 pr-2">รหัส</th><th class="py-1.5 pr-2 text-center whitespace-nowrap">รูปสลิป</th><th class="py-1.5">รายละเอียด</th></tr></thead>
                                     <tbody id="slip-history-body"><tr><td colspan="7" class="py-3 text-slate-400">ยังไม่มีประวัติ</td></tr></tbody>
                                 </table>
+                                <div id="slip-history-pager" class="mt-3 flex items-center justify-center gap-2 text-xs"></div>
                             </div>
                     </div>
                 </div>
@@ -5416,7 +5548,7 @@ app.get('/', (req, res) => {
             if (!currentActivePageId) return;
             const el = document.getElementById('slip-provider-status');
             try {
-                const r = await (await fetch('/api/slip/status?token=' + authToken + '&pageId=' + currentActivePageId)).json();
+                const r = await (await fetch('/api/slip/status?token=' + authToken + '&pageId=' + currentActivePageId + '&page=' + (window.slipHistPage || 0))).json();
                 if (!r.success) { el.innerText = ''; return; }
                 let t = '';
                 if (r.quota && r.quota.remaining !== undefined && r.quota.remaining !== null) t += '📊 โควตาตรวจสลิปคงเหลือ ' + r.quota.remaining + ' ครั้ง';
@@ -5436,8 +5568,26 @@ app.get('/', (req, res) => {
                 });
                 const hb = document.getElementById('slip-history-body');
                 if (hb) hb.innerHTML = rows || '<tr><td colspan="7" class="py-3 text-slate-400">ยังไม่มีประวัติ</td></tr>';
+                // 📄 แบ่งหน้า (หน้าละ 30 รายการ · เก็บย้อนหลัง 7 วัน)
+                const pg = document.getElementById('slip-history-pager');
+                if (pg) {
+                    const P = r.pages || 1, cur = r.page || 0;
+                    window.slipHistPage = cur;
+                    const btn = function(to, label, off) { return '<button type="button" onclick="slipHistGo(' + to + ')" ' + (off ? 'disabled ' : '') + 'class="px-3 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed">' + label + '</button>'; };
+                    pg.innerHTML = P > 1 ? btn(cur - 1, '‹ ใหม่กว่า', cur <= 0) + '<span class="text-slate-500">หน้า ' + (cur + 1) + ' / ' + P + ' · ทั้งหมด ' + r.total + ' รายการ</span>' + btn(cur + 1, 'เก่ากว่า ›', cur >= P - 1)
+                        : (r.total ? '<span class="text-slate-400">ทั้งหมด ' + r.total + ' รายการ</span>' : '');
+                }
+                // 🖼️ สถานะการเก็บรูปสลิป
+                const si = document.getElementById('slip-img-store-info');
+                if (si && r.imgStore) {
+                    const st = r.imgStore;
+                    si.innerText = st.enabled
+                        ? '🖼️ เก็บรูปสลิปไว้ ' + st.days + ' วัน · ตอนนี้ ' + st.count + ' รูป (' + (st.bytes / 1048576).toFixed(1) + ' / ' + Math.round(st.maxBytes / 1048576) + ' MB)' + (st.shrink ? '' : ' · ⚠️ ยังไม่ได้ติดตั้ง sharp: เก็บรูปขนาดเดิม')
+                        : '🖼️ ยังไม่ได้เชื่อม Upstash: ไม่ได้เก็บรูปสลิป (กดดูได้จนกว่าลิงก์ Facebook จะหมดอายุ)';
+                }
             } catch (e) { el.innerText = ''; }
         }
+        function slipHistGo(p) { window.slipHistPage = Math.max(0, p); loadSlipStatus(); }
 
         // 👤 ปุ่มตัดสินสลิป (รอแอดมินตรวจ / ตรวจไม่ได้ / ปัญหาระบบ)
         // แถว "สลิปไม่ถูกต้อง" -> มีปุ่มแก้ผลแบบเล็ก (อนุมัติ / ตรวจใหม่) เผื่อระบบตัดสินผิด
@@ -8044,7 +8194,7 @@ app.get('/', (req, res) => {
             document.getElementById('tab-' + tabId).classList.remove('hidden');
             if(tabId === 'beemove') loadBeemove();
             if (window.slipHistTimer) { clearInterval(window.slipHistTimer); window.slipHistTimer = null; }
-            if(tabId === 'sliphistory') { loadSlipStatus(); window.slipHistTimer = setInterval(function() { if (!document.hidden && !document.querySelector('#slip-history-body button:disabled')) loadSlipStatus(); }, 20000); }
+            if(tabId === 'sliphistory') { window.slipHistPage = 0; loadSlipStatus(); window.slipHistTimer = setInterval(function() { if (!document.hidden && !document.querySelector('#slip-history-body button:disabled')) loadSlipStatus(); }, 20000); }
             if(tabId === 'broadcast') loadBroadcastInfo();
             if(tabId === 'live') { loadLiveList(); startLivePolling(); if (!pageLabels.length) loadLiveBcLabels(); else { renderLiveBcLabels(); renderKwLabels(); } } else { stopLivePolling(); }
             document.getElementById('nav-' + tabId).className = "flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium bg-blue-50 text-blue-600";
@@ -8539,8 +8689,14 @@ app.get('/api/slip/image', checkAuth, async (req, res) => {
   const pageData = usersDB[req.userId]?.pages[req.query.pageId];
   if (!pageData) return res.status(404).send('ไม่พบเพจ');
   const a = (pageData.slipAttempts || []).find(x => x.id === String(req.query.id || ''));
-  if (!a || !a.imageUrl) return res.status(404).send('ไม่พบรูป');
-  // ดึงจากลิงก์ของ Facebook ตรง ๆ (ไม่เก็บสำรอง) · ลิงก์หมดอายุ = เปิดไม่ได้
+  if (!a || (!a.imageUrl && !a.imgKey)) return res.status(404).send('ไม่พบรูป');
+  // 🖼️ รูปที่เก็บไว้ใน Upstash ก่อน (เปิดได้ 7 วัน)
+  if (a.imgKey) {
+    const saved = await readSlipImage(a.imgKey);
+    if (saved) return res.set('Content-Type', imgType(saved)).set('Cache-Control', 'private, max-age=86400').send(saved);
+  }
+  if (!a.imageUrl) return res.status(410).send('รูปนี้ถูกลบแล้ว (เก็บไว้ ' + SLIP_IMG_DAYS + ' วัน)');
+  // ไม่มีรูปที่เก็บไว้ -> ดึงจากลิงก์ของ Facebook · ลิงก์หมดอายุ = เปิดไม่ได้
   try {
     const r = await axios.get(a.imageUrl, { responseType: 'arraybuffer', timeout: 20000, maxContentLength: 10 * 1024 * 1024 });
     const buf = Buffer.from(r.data);
@@ -8552,14 +8708,19 @@ app.get('/api/slip/image', checkAuth, async (req, res) => {
 app.get('/api/slip/status', checkAuth, async (req, res) => {
   const pageData = usersDB[req.userId]?.pages[req.query.pageId];
   if (!pageData) return res.json({ success: false, error: 'ไม่พบข้อมูลเพจนี้' });
-  const attempts = (pageData.slipAttempts || []).filter(a => a.result !== 'notslip').slice(0, 30);
+  const allAtt = (pageData.slipAttempts || []).filter(a => a.result !== 'notslip');
+  const PER = 30, pages = Math.max(1, Math.ceil(allAtt.length / PER));
+  const page = Math.min(Math.max(0, parseInt(req.query.page, 10) || 0), pages - 1);
+  const attempts = allAtt.slice(page * PER, page * PER + PER);
   // เติมชื่อเฟสของคนส่ง (ถาม Facebook เฉพาะคนที่ยังไม่รู้ชื่อ ไม่เกิน 10 คนต่อครั้ง)
   const missing = Array.from(new Set(attempts.filter(a => a.senderId && !a.name && !knownNameForPsid(pageData, a.senderId)).map(a => a.senderId))).slice(0, 10);
   await Promise.all(missing.map(id => nameForPsid(pageData, id)));
   for (const a of attempts) if (!a.name && a.senderId) { const n = knownNameForPsid(pageData, a.senderId); if (n) a.name = n; }
   for (const a of attempts) if (!a.id) a.id = crypto.randomBytes(5).toString('hex'); // ประวัติเก่าก่อนอัปเดต
-  const outAttempts = attempts.map(({ imageUrl, ...a }) => ({ ...a, hasImage: !!imageUrl }));
-  res.json({ success: true, provider: pageData.config.slipProvider || 'zwiz', quota: pageData.slipQuota || null, lastError: pageData.lastSlipError || null, attempts: outAttempts });
+  const outAttempts = attempts.map(({ imageUrl, imgKey, ...a }) => ({ ...a, hasImage: !!(imageUrl || imgKey), imgSaved: !!imgKey }));
+  await loadSlipImgIndex();
+  res.json({ success: true, provider: pageData.config.slipProvider || 'zwiz', quota: pageData.slipQuota || null, lastError: pageData.lastSlipError || null, attempts: outAttempts,
+    page, pages, total: allAtt.length, imgStore: slipImgStats() });
 });
 
 // ===== 👤 แอดมินตัดสินสลิปที่รอตรวจ / 🔁 ตรวจใหม่ =====
@@ -10800,10 +10961,14 @@ async function processSlipImage(targetRecord, pageId, senderId, imageUrl, attemp
   } finally {
     // ผูกลิงก์รูปกับผลตรวจของรูปนี้ (กดดูรูปสลิปได้ในประวัติ)
     const pd = targetRecord.pageData;
+    const withImg = [];
     for (const a of (pd.slipAttempts || [])) {
       if (a.time < t0) break;
       if (a.senderId === senderId && !a.imageUrl && a.result !== 'noimage') a.imageUrl = url;
+      if (a.senderId === senderId && a.imageUrl === url && a.result !== 'notslip' && a.result !== 'noimage') withImg.push(a);
     }
+    // 🖼️ เก็บรูปสลิปไว้ใน Upstash (ทำเบื้องหลัง ไม่ให้ตอบลูกค้าช้า) · รูปที่ไม่ใช่สลิปไม่เก็บ
+    if (withImg.length && url) storeSlipImage(pageId, url).then(k => { if (k) withImg.forEach(a => { a.imgKey = k; }); }).catch(() => {});
     // ลองใหม่ -> เก็บแค่ผลล่าสุดของรูปนี้ (ลบแถว "รอลองใหม่" เดิม ไม่ให้ประวัติรก)
     if (oldRetry && oldRetry.size && Array.isArray(pd.slipAttempts)) pd.slipAttempts = pd.slipAttempts.filter(a => !oldRetry.has(a.id));
   }
@@ -11026,7 +11191,7 @@ function logSlipAttempt(pageData, rec) {
   if (!pageData.slipAttempts) pageData.slipAttempts = [];
   const name = rec.name || (rec.senderId ? knownNameForPsid(pageData, rec.senderId) : '');
   pageData.slipAttempts.unshift({ id: crypto.randomBytes(5).toString('hex'), time: Date.now(), ...rec, name, amount: rec.amount !== undefined ? Number(rec.amount) || 0 : undefined });
-  if (pageData.slipAttempts.length > 50) pageData.slipAttempts.length = 50;
+  trimSlipAttempts(pageData); // เก็บ 7 วัน ไม่เกิน 1,500 รายการ
 }
 // 🆕 ลูกค้าเคยซื้อกับเพจนี้หรือยัง: ชนะประมูล / มียอดที่ต้องจ่าย / เคยโอน / อยู่ในรายชื่อลูกค้า (ทุกไลฟ์ที่ยังเก็บไว้)
 function hasPurchaseHistory(pageData, uid) {
