@@ -65,10 +65,47 @@ function fbPauseWarning(pageData) {
 
 // ⚡ รันงานเบื้องหลังแบบไม่บล็อกกัน (คอมเมนต์ / สลิป แต่ละอันทำงานพร้อมกัน)
 // สติกเกอร์ ปุ่มไลก์ (👍) และ GIF ใน Messenger มาเป็น attachment ชนิด image -> ไม่ใช่สลิป
+// ลิงก์รูปสติกเกอร์ของ Facebook อยู่ในโฟลเดอร์ t39.1997-6 (รูปที่ลูกค้าส่งปกติอยู่ที่อื่น)
+function isStickerUrl(u) { return /\/t39\.1997-6\//.test(String(u || '')); }
+// อ่านขนาดรูปจากหัวไฟล์ (ไม่ต้องถอดรหัสทั้งรูป): PNG / JPEG / WebP / GIF
+function imageDims(buf) {
+  try {
+    if (!buf || buf.length < 30) return null;
+    if (buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG') return { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
+    if (buf.toString('ascii', 0, 3) === 'GIF') return { w: buf.readUInt16LE(6), h: buf.readUInt16LE(8), anim: true };
+    if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+      const fmt = buf.toString('ascii', 12, 16);
+      if (fmt === 'VP8X') return { w: 1 + buf.readUIntLE(24, 3), h: 1 + buf.readUIntLE(27, 3), anim: !!(buf[20] & 0x02) };
+      if (fmt === 'VP8L') { const b = buf.readUInt32LE(21); return { w: 1 + (b & 0x3FFF), h: 1 + ((b >>> 14) & 0x3FFF) }; }
+      if (fmt === 'VP8 ') return { w: buf.readUInt16LE(26) & 0x3FFF, h: buf.readUInt16LE(28) & 0x3FFF };
+      return null;
+    }
+    if (buf[0] === 0xFF && buf[1] === 0xD8) {
+      let i = 2;
+      while (i + 9 < buf.length) {
+        if (buf[i] !== 0xFF) { i++; continue; }
+        const mk = buf[i + 1];
+        if (mk === 0xD8 || mk === 0x01 || (mk >= 0xD0 && mk <= 0xD7)) { i += 2; continue; }
+        if (mk >= 0xC0 && mk <= 0xCF && mk !== 0xC4 && mk !== 0xC8 && mk !== 0xCC) return { w: buf.readUInt16BE(i + 7), h: buf.readUInt16BE(i + 5) };
+        i += 2 + buf.readUInt16BE(i + 2);
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+// รูปเล็กเกือบสี่เหลี่ยมจัตุรัส (สติกเกอร์ / ปุ่มไลก์ / อีโมจิ) หรือรูปเคลื่อนไหว = ไม่ใช่สลิป (สลิปเป็นรูปแนวตั้ง)
+function looksLikeSticker(buf) {
+  const d = imageDims(buf);
+  if (!d || !d.w || !d.h) return false;
+  if (d.anim) return true;
+  const r = d.w / d.h;
+  return Math.max(d.w, d.h) <= 640 && r >= 0.75 && r <= 1.33;
+}
 function isStickerOrGif(message, att) {
   if (message && message.sticker_id) return true;
   const p = att && att.payload || {};
   if (p.sticker_id) return true;
+  if (isStickerUrl(p.url)) return true;
   const url = String(p.url || '').toLowerCase();
   if (/\.gif(\?|$)/.test(url)) return true;
   if (/(^|\/\/)[^/]*(giphy|tenor)\./.test(url)) return true;
@@ -102,12 +139,12 @@ function collectImageUrls(obj, out, depth) {
   out = out || []; depth = depth || 0;
   if (!obj || depth > 8) return out;
   if (typeof obj === 'string') {
-    if (/^https?:\/\//i.test(obj) && /(fbcdn\.net|fbsbx\.com|scontent|\.(jpe?g|png|webp)(\?|$))/i.test(obj) && !/\.gif(\?|$)/i.test(obj) && !out.includes(obj)) out.push(obj);
+    if (/^https?:\/\//i.test(obj) && /(fbcdn\.net|fbsbx\.com|scontent|\.(jpe?g|png|webp)(\?|$))/i.test(obj) && !/\.gif(\?|$)/i.test(obj) && !isStickerUrl(obj) && !out.includes(obj)) out.push(obj);
     return out;
   }
   if (Array.isArray(obj)) { for (const x of obj) collectImageUrls(x, out, depth + 1); return out; }
   if (typeof obj === 'object') for (const k of Object.keys(obj)) {
-    if (/^(id|link|permalink|profile_pic|from|to)$/.test(k)) continue;
+    if (/^(id|link|permalink|profile_pic|from|to|sticker)$/.test(k)) continue; // sticker = รูปสติกเกอร์/ปุ่มไลก์ ไม่ใช่สลิป
     collectImageUrls(obj[k], out, depth + 1);
   }
   return out;
@@ -124,6 +161,7 @@ async function fetchSlipFromCard(targetRecord, pageId, senderId, mid) {
   try {
     const r = await axios.get('https://graph.facebook.com/v19.0/' + encodeURIComponent(mid), { params: { fields: FIELDS, access_token: token }, timeout: 15000 });
     raw = JSON.stringify(r.data || {}).slice(0, 400);
+    if (r.data && r.data.sticker) { console.log('🙂 [Slip Card] ข้อความนี้เป็นสติกเกอร์/ปุ่มไลก์ ไม่ใช่สลิป -> ข้าม'); return; }
     urls = collectImageUrls(r.data);
   } catch (e) { err = graphErrorMessage(e); }
   // 2) ไม่ได้รูป: ไล่หาจากข้อความล่าสุดในห้องแชทของลูกค้า (บางครั้งข้อมูลการ์ดอยู่ที่นี่)
@@ -134,6 +172,7 @@ async function fetchSlipFromCard(targetRecord, pageId, senderId, mid) {
         const r2 = await axios.get('https://graph.facebook.com/v19.0/' + encodeURIComponent(convId) + '/messages', { params: { fields: 'id,created_time,from,' + FIELDS, limit: 10, access_token: token }, timeout: 15000 });
         for (const m of (r2.data && r2.data.data) || []) {
           if (String(m.from && m.from.id) !== String(senderId)) continue;
+          if (m.sticker) continue; // สติกเกอร์ / ปุ่มไลก์ 👍 ไม่ใช่สลิป
           if (m.id !== mid && Date.now() - (Date.parse(m.created_time) || 0) > 10 * 60000) continue;
           urls = urls.concat(collectImageUrls(m).filter(u => !urls.includes(u)));
           if (!raw) raw = JSON.stringify(m).slice(0, 400);
@@ -1408,6 +1447,7 @@ async function verifySlipWithZwiz(imageUrl, cfg) {
   }
   const buf = Buffer.from(img.data);
   if (buf.length > 5 * 1024 * 1024) return { slip: null, errCode: 'FILE_TOO_LARGE' };
+  if (looksLikeSticker(buf)) return { slip: null, errCode: 'NOT_A_SLIP', sticker: true, detail: 'สติกเกอร์ / ปุ่มไลก์ / รูปเล็ก ไม่ใช่สลิป' };
   let type = String(img.headers?.['content-type'] || 'image/jpeg').split(';')[0];
   if (!/^image\/(jpe?g|png|webp)$/.test(type)) type = 'image/jpeg';
 
@@ -1593,6 +1633,7 @@ async function verifySlipWithGoogleVision(imageUrl, cfg) {
   catch (e) { return { slip: null, errCode: 'IMAGE_DOWNLOAD_FAILED' }; }
   const buf = Buffer.from(img.data);
   if (buf.length > 10 * 1024 * 1024) return { slip: null, errCode: 'FILE_TOO_LARGE' };
+  if (looksLikeSticker(buf)) return { slip: null, errCode: 'NOT_A_SLIP', sticker: true, detail: 'สติกเกอร์ / ปุ่มไลก์ / รูปเล็ก ไม่ใช่สลิป' };
   let r;
   try {
     r = await axios.post('https://vision.googleapis.com/v1/images:annotate', {
@@ -1865,6 +1906,7 @@ async function verifySlipWithOcrServer(imageUrl, cfg) {
   try { buf = Buffer.from((await axios.get(imageUrl, { responseType: 'arraybuffer', timeout: 20000 })).data); }
   catch (e) { return { slip: null, errCode: 'IMAGE_DOWNLOAD_FAILED' }; }
   if (buf.length > 10 * 1024 * 1024) return { slip: null, errCode: 'FILE_TOO_LARGE' };
+  if (looksLikeSticker(buf)) return { slip: null, errCode: 'NOT_A_SLIP', sticker: true, detail: 'สติกเกอร์ / ปุ่มไลก์ / รูปเล็ก ไม่ใช่สลิป' };
   const o = await callOcrServerShared(cfg, buf);
   if (o.errCode) { console.error('❌ [OCR Server]', o.errCode, o.detail || ''); return { slip: null, errCode: o.errCode, detail: o.detail || '' }; }
   // เซิร์ฟเวอร์ OCR เช็กเร็วแล้วว่าไม่ใช่สลิป (ไม่มี QR + ไม่มีข้อความแบบสลิป) / รูปไม่มีตัวหนังสือเลย -> ไม่ใช่สลิป (เงียบ ไม่ลงประวัติ)
@@ -2082,10 +2124,24 @@ function nameOnlyCompare(want, got, fuzzy) {
   return similarity(gl, wl.slice(0, Math.max(gl.length, 1))) < 0.5 ? 'mismatch' : 'unclear';
 }
 const NAME_ONLY_TITLE_RE = /(นางสาว|น\.\s*ส|นาย|นาง|MISS|MRS|MR\b|MS\b)/i;
+// ชื่อผู้รับยาวจนขึ้นบรรทัดใหม่ (เช่น กรุงไทย "นาย ณัฐวุฒิ อบ" / "แก้ว") -> ลองต่อบรรทัดถัดไปเข้ากับชื่อ
+// ต่อทั้งแบบติดกัน (นามสกุลถูกตัดกลางคำ) และเว้นวรรค · นับว่าตรงก็ต่อเมื่อต่อแล้วตรงกับชื่อที่ตั้งไว้ (บรรทัดถัดไปเป็นชื่อธนาคาร = ไม่ตรง)
+function wrappedNameVariants(name, ocrText) {
+  const out = [String(name || '')];
+  const nm = out[0].trim();
+  if (!nm) return out;
+  const lines = String(ocrText || '').split('\n').map(l => l.trim()).filter(Boolean);
+  const i = lines.findIndex(l => l.includes(nm));
+  if (i < 0 || i + 1 >= lines.length) return out;
+  const next = lines[i + 1].replace(/^[^\u0E01-\u0E2E\u0E40-\u0E44]+|[^\u0E00-\u0E7F]+$/g, ''); // เก็บสระหน้า เ แ โ ใ ไ
+  if (next && next.length <= 20 && /^[\u0E00-\u0E7F ]+$/.test(next)) out.push(nm + next, nm + ' ' + next);
+  return out;
+}
 function slipNameOnlyCheck(cfg, slip) {
   const wants = String(cfg.merchantName || '').split(/[,/]/).map(x => x.trim()).filter(Boolean);
   const fuzzy = !!slip.unverified; // อ่านจากรูป: ยอมตัวอักษรที่ OCR อ่านสลับกันบ่อย
-  if (slip.receiverNameTh) for (const w of wants) if (nameOnlyCompare(w, slip.receiverNameTh, fuzzy) === 'match') return { result: 'match', name: slip.receiverNameTh };
+  const rcvVariants = slip.receiverNameTh ? wrappedNameVariants(slip.receiverNameTh, slip.ocrText) : [];
+  for (const nm of rcvVariants) for (const w of wants) if (nameOnlyCompare(w, nm, fuzzy) === 'match') return { result: 'match', name: nm };
   if (fuzzy) {
     // หาชื่อร้านทั้งชื่อ+นามสกุลในข้อความ (รวมกรณีขึ้นบรรทัดใหม่) · ถ้าเจอแค่ในบรรทัดชื่อแรก (ผู้โอน) ไม่นับ
     const lines = String(slip.ocrText || '').split('\n').map(l => l.trim()).filter(Boolean);
@@ -2098,8 +2154,12 @@ function slipNameOnlyCheck(cfg, slip) {
       const one = lines[i].replace(/^[^฀-๿a-zA-Z]+/, '');
       const nextIsSender = titled.length >= 2 && i + 1 === titled[0];
       const two = one + ' ' + (nextIsSender ? '' : (lines[i + 1] || ''));
-      // บรรทัดชื่อผู้รับที่ย่อนามสกุล เช่น "น.ส. วราภรณ์ แ"
-      if (titled.includes(i)) for (const w of wants) if (nameOnlyCompare(w, one.replace(/^.*?(?=นางสาว|น\.\s*ส|นาย|นาง|MISS|MRS|MR|MS)/i, ''), true) === 'match') return { result: 'match', name: one };
+      // บรรทัดชื่อผู้รับที่ย่อนามสกุล เช่น "น.ส. วราภรณ์ แ" · หรือนามสกุลขึ้นบรรทัดใหม่ "นาย ณัฐวุฒิ อบ" / "แก้ว"
+      if (titled.includes(i)) {
+        const base = one.replace(/^.*?(?=นางสาว|น\.\s*ส|นาย|นาง|MISS|MRS|MR|MS)/i, '');
+        for (const nm of (nextIsSender ? [base] : wrappedNameVariants(base, lines.join('\n'))))
+          for (const w of wants) if (nameOnlyCompare(w, nm, true) === 'match') return { result: 'match', name: nm };
+      }
       for (const w of wants) {
         const ws = nameSkel(nameOnlyTokens(w).join(''));
         if (nameOnlyTokens(w).length < 2 || ws.length < 6) continue;   // ต้องมีทั้งชื่อและนามสกุล
@@ -10954,6 +11014,7 @@ app.get('/webhook', (req, res) => {
 async function processSlipImage(targetRecord, pageId, senderId, imageUrl, attempt = 0) {
   const t0 = Date.now();
   const url = String(imageUrl || '').slice(0, 2000);
+  if (isStickerUrl(url)) { console.log(`🙂 [Page: ${pageId}] รูปจาก ${senderId} เป็นสติกเกอร์ ไม่ใช่สลิป -> ข้าม`); return 'notslip'; }
   // แถว "รอลองใหม่" เดิมของรูปนี้ (ลบทิ้งเมื่อลองใหม่เสร็จ เหลือแค่ผลล่าสุด)
   const oldRetry = attempt > 0 ? new Set((targetRecord.pageData.slipAttempts || []).filter(a => a.result === 'retry' && a.senderId === senderId && a.imageUrl === url).map(a => a.id)) : null;
   try {
@@ -11039,7 +11100,7 @@ async function processSlipImageInner(targetRecord, pageId, senderId, imageUrl, a
     const mode = configStore.slipUnreadableMode || 'smart';
     const payCtx = isPaymentContext(targetRecord.pageData, senderId);
     // เซิร์ฟเวอร์ OCR แยกได้ชัด: ไม่ใช่สลิปแน่ ๆ -> เงียบ (แม้ลูกค้ากำลังจ่ายเงิน เช่น ส่งรูปที่อยู่/รูปพระ) · ดูเหมือนสลิปแต่อ่านไม่ออก -> ขอรูปใหม่
-    const notSlipSure = provider === 'ocr' && errCode === 'NOT_A_SLIP';
+    const notSlipSure = (provider === 'ocr' && errCode === 'NOT_A_SLIP') || !!slipResult.sticker; // สติกเกอร์/ปุ่มไลก์ = เงียบทุกผู้ให้บริการ
     const slipLikeErr = errCode === 'SLIP_UNREADABLE';
     // ไม่ใช่สลิปแน่ ๆ -> ไม่ตอบอะไรเลย ทุกโหมด
     const notify = !systemErr && !notSlipSure && (mode === 'always' || (mode === 'smart' && (slipLikeErr || payCtx)));
