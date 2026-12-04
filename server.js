@@ -3281,11 +3281,12 @@ function smartThaiAddress(text, postcode) {
       if (hay.includes(r.an)) { sc += 3; aHit = true; }
       else if (r.an.startsWith('เมือง') && hay.includes('เมือง')) { sc += 2; aHit = true; }
       else if (amphoeShort && amphoeShort !== r.an && hay.includes(amphoeShort)) sc += 1;
-      if (hay.includes(r.pn) || (isBangkok(r.p) && /กรุงเทพ/.test(raw))) sc += 2;
+      const pHit = hay.includes(r.pn) || (isBangkok(r.p) && /กรุงเทพ/.test(raw));
+      if (pHit) sc += 2;
       if (zip && r.z === zip) sc += 2;
       // ให้ความสำคัญกับ marker ที่ลูกค้าพิมพ์มาเอง
       if (marked.district && compactTh(marked.district) === r.dn) sc += 2;
-      if (sc > bestScore) { best = { ...r, _dHit: dHit, _dWeak: dWeak, _aHit: aHit, _fuzzy: false }; bestScore = sc; tie = false; }
+      if (sc > bestScore) { best = { ...r, _dHit: dHit, _dWeak: dWeak, _aHit: aHit, _pHit: pHit, _fuzzy: false }; bestScore = sc; tie = false; }
       else if (sc === bestScore && best && dHit && !dWeak && (best.d !== r.d || best.a !== r.a)) tie = true; // ตำบล 2 ชื่อคะแนนเท่ากัน = ไม่ชัวร์
     }
     // ไม่พบชื่อตำบลตรงๆ: ลองหาคำที่คล้ายชื่อตำบลในรหัสไปรษณีย์เดียวกัน (พิมพ์ผิดเล็กน้อย)
@@ -3329,7 +3330,12 @@ function smartThaiAddress(text, postcode) {
       // เดา = พิมพ์ตำบลผิด/ไม่มีตำบล/อำเภอไม่ตรง -> ให้แอดมินตรวจเลือกเอง
       // ลูกค้าเขียน ต./แขวง ไว้ แต่ไม่ตรงกับตำบลที่ระบบเลือก (เช่น พิมพ์ผิด) = เดา (ยกเว้นมีหมู่/ซอย/ถนนติดท้ายชื่อ)
       const mdBad = !!mdN && mdN !== best.dn && !(mdN.startsWith(best.dn) && /^(หมู่|ม|ซอย|ซ|ถนน|ถ)/.test(mdN.slice(best.dn.length)));
-      const guess = !!(best._fuzzy || !best._dHit || best._dWeak || (tie && !best._fuzzy) || mdBad || !best._aHit || (zip && best.z !== zip));
+      // รหัส ปณ. ที่ลูกค้าเขียนไม่มีในฐานข้อมูล (เช่น 10320 ห้วยขวาง/ดินแดง มีใช้จริงแต่ฐานข้อมูลไม่มี)
+      // แต่ตำบล/อำเภอ/จังหวัดชัดเจน -> ใช้รหัสตามฐานข้อมูล ไม่ถือว่าเดา (รหัสที่มีในฐานข้อมูลแต่ไม่ตรง = ยังให้ยืนยันเหมือนเดิม)
+      const zipUnknown = !!zip && !thaiAddrByZip.has(zip);
+      const strongLoc = best._dHit && !best._dWeak && !best._fuzzy && best._aHit && best._pHit && !tie && !mdBad;
+      const zipBad = !!zip && best.z !== zip && !(zipUnknown && strongLoc);
+      const guess = !!(best._fuzzy || !best._dHit || best._dWeak || (tie && !best._fuzzy) || mdBad || !best._aHit || zipBad);
       return { ...parts, ok: true, source: 'db', guess, formatted: formatThaiAddress(parts) };
     }
   }
@@ -3461,6 +3467,9 @@ function sureTambonFromText(text, zip) {
     const mc = compactTh(String(marked.city || '').replace(/^(อำเภอ|เขต|อ\.)/, ''));
     const inAmp = mc ? rows.filter(r => r.an === mc || r.an === 'เมือง' + mc || (mc === 'เมือง' && r.an.startsWith('เมือง'))) : [];
     const pool = inAmp.length ? inAmp : rows;
+    // ชื่อตำบลแบบย่อที่ตัดชื่ออำเภอออก: ต.ตลาด อ.กระทุ่มแบน = ต.ตลาดกระทุ่มแบน · ต.ใหญ่ อ.บางพลี = ต.บางพลีใหญ่
+    const shortAmp = one(pool.filter(r => { const as = r.an.replace(/^เมือง/, ''); return r.dn !== md && (r.dn === md + r.an || r.dn === md + as || r.dn === r.an + md || r.dn === as + md); }));
+    if (shortAmp) return shortAmp;
     // พิมพ์ผิด 1 ตัว · สะกดสระ/วรรณยุกต์ต่าง · ออกเสียงเหมือนกัน (เช่น วังส้าน = วังซ่าน)
     // · ไม่ได้พิมพ์คำว่า "ถนน" หน้าชื่อแขวง (เช่น แขวงนครไชยศรี = แขวงถนนนครไชยศรี)
     const ms = skel(md), mf = thFold(md);
@@ -9951,10 +9960,16 @@ async function runBuyersJob(pageData, s, matched) {
           if (!thaiAddrDb) await loadThaiAddressDb();
           const fixed = smartThaiAddress(item.address, item.postcode);
           if (fixed.ok && fixed.formatted) {
+            const zip0 = String(item.postcode || '');
             item.address = fixed.formatted;
             item.postcode = fixed.postal_code;
             item.addrGuess = !!fixed.guess;
             if (fixed.source !== 'marker') item.note = 'ระบบจัดรูปแบบที่อยู่ให้แล้ว';
+            // แจ้งเมื่อระบบเปลี่ยนรหัส ปณ. ที่ลูกค้าเขียน
+            if (zip0 && fixed.postal_code && zip0 !== String(fixed.postal_code)) {
+              item.note = (item.note ? item.note + ' · ' : '') + 'เปลี่ยนรหัส ปณ. ' + zip0 + ' -> ' + fixed.postal_code
+                + (!thaiAddrByZip.has(zip0) ? ' (รหัสที่ลูกค้าเขียนไม่มีในฐานข้อมูลที่อยู่)' : '');
+            }
           }
           if (fromImage) { item.ocrConf = ocrConf; item.note = '🖼️ อ่านที่อยู่จากรูปที่ลูกค้าส่ง (OCR' + (ocrConf ? ' ความมั่นใจ ' + Math.round(ocrConf) + '%' : '') + ') กรุณาตรวจชื่อ/ที่อยู่/เบอร์อีกครั้ง' + (item.note ? ' · ' + item.note : ''); }
           delete item.autoLoc;
