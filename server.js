@@ -2205,7 +2205,17 @@ const ADDR_PATTERNS = [
   /ถนน|ถ\.\s*\S/, /ซอย|ซ\.\s*\S/, /หมู่\s*\d|หมู่ที่|ม\.\s*\d/, /บ้านเลขที่|เลขที่/,
   /\d+\/\d+/, /หมู่บ้าน|คอนโด|อาคาร|อพาร์ท|ห้องเลขที่/
 ];
-const PHONE_RE = /(?<!\d)(?:\+?66[ -]?|0)\d(?:[ -]?\d){7,8}(?!\d)/;
+// ช่องว่าง/ขีดแบบพิเศษ (iPhone / การ์ดรายชื่อ / คัดลอกจากเว็บ) -> ช่องว่าง/ขีดธรรมดา · ลบตัวอักษรล่องหน · เลขไทย -> เลขอารบิก
+// (เดิม: "086 844 3275" ที่คั่นด้วยช่องว่างพิเศษ อ่านไม่เป็นเบอร์ เลยไปอยู่ในช่องที่อยู่)
+function normalizeTextChars(t) {
+  return String(t || '')
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+    .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, '-')
+    .replace(/[๐-๙]/g, d => String('๐๑๒๓๔๕๖๗๘๙'.indexOf(d)));
+}
+// เบอร์โทร: คั่นกลุ่มตัวเลขด้วยช่องว่าง/ขีด/จุด ได้ไม่เกิน 2 ตัว (086 844 3275 · 086-844-3275 · 086.844.3275 · 086  844  3275)
+const PHONE_RE = /(?<!\d)(?:\+?66[ .\-]{0,2}|0)[2-9](?:[ .\-]{0,2}\d){7,8}(?!\d)/; // เบอร์ไทยขึ้นต้น 02-09 (กันวันที่ 01.12.2569)
 const PHONE_RE_G = new RegExp(PHONE_RE.source, 'g');
 const POSTCODE_RE = /(?<!\d)[1-9]\d{4}(?!\d)/g;
 const CHAT_WORDS = /สลิป|โอน|ขอบคุณ|สนใจ|ราคา|เท่าไหร่|ไหม|มั้ย|\?|ค่ะ$|ครับ$|คะ$|จ้า|นะ|จัดส่ง|ส่งของ|ที่อยู่|บาท|ยอด|สั่ง/;
@@ -2391,7 +2401,7 @@ function parseAddressBlock(texts, nameHint) {
 
 // msgs: [{ text, time }] เฉพาะข้อความที่ลูกค้าพิมพ์มา
 function extractAddressInfo(msgs) {
-  const list = (msgs || []).filter(m => m.text && String(m.text).trim()).sort((a, b) => a.time - b.time);
+  const list = (msgs || []).map(m => ({ ...m, text: normalizeTextChars(m.text) })).filter(m => m.text && String(m.text).trim()).sort((a, b) => a.time - b.time);
   if (!list.length) return null;
 
   // จัดกลุ่มข้อความที่ส่งติดๆ กัน (ห่างกันไม่เกิน 10 นาที) เพราะลูกค้ามักพิมพ์ชื่อ/ที่อยู่/เบอร์แยกข้อความ
@@ -3223,7 +3233,7 @@ function sameNameTambonOnly(rows, r, hay, raw) {
 }
 
 function smartThaiAddress(text, postcode) {
-  const raw = applyProvinceAliases(normalizeMarkers(String(text || '').replace(PHONE_RE_G, ' ').replace(RANK_MASK_RE, '$1'))).replace(/\s+/g, ' ').trim();
+  const raw = applyProvinceAliases(normalizeMarkers(normalizeTextChars(text).replace(PHONE_RE_G, ' ').replace(RANK_MASK_RE, '$1'))).replace(/\s+/g, ' ').trim();
   const marked = parseThaiAddress(raw, postcode);
   const pcs = raw.match(/(?<!\d)[1-9]\d{4}(?!\d)/g) || [];
   const zip = String(postcode || '').trim() || (pcs.length ? pcs[pcs.length - 1] : '');
@@ -10439,6 +10449,11 @@ app.post('/api/live/buyers/fix-address', checkAuth, async (req, res) => {
   for (const uid of ids) {
     const item = s.buyers.get(uid);
     if (!item || !item.address) continue;
+    // ช่องเบอร์ว่าง แต่มีเบอร์ติดอยู่ในช่องที่อยู่ (เช่น คั่นด้วยช่องว่างพิเศษ) -> ย้ายไปช่องเบอร์
+    if (!String(item.phone || '').trim()) {
+      const pm = (normalizeTextChars(item.address) + '\n' + normalizeTextChars(item.raw)).match(PHONE_RE);
+      if (pm) { let ph = pm[0].replace(/\D/g, ''); if (ph.startsWith('66')) ph = '0' + ph.slice(2); item.phone = ph; }
+    }
     const r = smartThaiAddress(item.address, item.postcode);
     if (r.ok && r.formatted) {
       item.address = r.formatted;
