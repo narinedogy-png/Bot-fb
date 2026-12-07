@@ -8142,6 +8142,37 @@ app.get('/', (req, res) => {
             } catch(e) {}
         }
 
+        // 🛡️ ถามเรื่องพัสดุซ้ำ "ในแท็บใบแปะหน้า" (แท็บที่กำลังดูอยู่) แทนกล่อง confirm ในแท็บเดิม
+        // (กล่อง confirm ในแท็บที่อยู่ข้างหลัง Chrome ไม่แสดง -> แท็บใหม่ค้างที่ "กำลังสร้างเลขพัสดุ...")
+        // คืนค่า true = สร้างใหม่ (ซ้ำ) · false = ข้ามคนที่ซ้ำ · null = ปิดแท็บ (ยกเลิก)
+        function askShipDupInWindow(w, dups) {
+            return new Promise(function(resolve) {
+                let done = false;
+                const finish = function(v) { if(done) return; done = true; clearInterval(t); resolve(v); };
+                const t = setInterval(function() { if(w.closed) finish(null); }, 500);
+                try {
+                    let li = '';
+                    dups.slice(0, 15).forEach(function(x) {
+                        li += '<li>' + escapeHtml(x.name) + ' · ' + escapeHtml(x.trackingNo || 'รอเลขพัสดุ') + ' <span style="color:#94a3b8">(' + escapeHtml(new Date(x.at).toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' })) + ')</span></li>';
+                    });
+                    const btn = 'padding:10px 18px;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;margin:6px;';
+                    w.document.open();
+                    w.document.write('<!DOCTYPE html><html lang="th"><head><meta charset="UTF-8"><title>ใบแปะหน้า Bee Move</title></head>'
+                        + '<body style="font-family:sans-serif;max-width:620px;margin:40px auto;padding:0 16px;color:#334155">'
+                        + '<h3>⚠️ พบ ' + dups.length + ' คนที่สร้างพัสดุไปแล้วใน session นี้</h3>'
+                        + '<ul style="line-height:1.9">' + li + '</ul>'
+                        + '<div style="text-align:center;margin-top:24px">'
+                        + '<button id="bm-skip" style="' + btn + 'background:#059669;color:#fff;border:0">ข้ามคนที่ซ้ำ (ใช้ใบแปะหน้าเดิม)</button>'
+                        + '<button id="bm-again" style="' + btn + 'background:#fff;color:#b91c1c;border:1px solid #fca5a5">สร้างพัสดุใหม่ทั้งหมด (ซ้ำ · ตัดเงินอีกครั้ง)</button>'
+                        + '</div></body></html>');
+                    w.document.close();
+                    w.document.getElementById('bm-skip').onclick = function() { finish(false); };
+                    w.document.getElementById('bm-again').onclick = function() { finish(true); };
+                    w.focus();
+                } catch(e) { finish(confirm('พบ ' + dups.length + ' คนที่สร้างพัสดุไปแล้วใน session นี้' + NL + 'ตกลง = สร้างใหม่ (ซ้ำ) · ยกเลิก = ข้ามคนที่ซ้ำ')); }
+            });
+        }
+
         async function openBeemoveLabel(w, orderIds) {
             writeWaitPage(w, 'กำลังโหลดใบแปะหน้า A6 จาก Bee Move...');
             try {
@@ -8197,12 +8228,10 @@ app.get('/', (req, res) => {
                 });
                 let d = await res.json();
                 if(!d.success && d.duplicates && d.duplicates.length) {
-                    // 🛡️ กันสร้างใบแปะหน้าซ้ำ: เคยสร้างพัสดุให้คนนี้แล้วภายใน 10 ชม.
-                    let dm = '⚠️ พบ ' + d.duplicates.length + ' คนที่เคยสร้างพัสดุไปแล้วภายใน 10 ชม.:' + NL;
-                    d.duplicates.slice(0, 15).forEach(function(x) { dm += '• ' + x.name + ' · ' + (x.trackingNo || 'รอเลขพัสดุ') + ' (' + x.session + ' ' + new Date(x.at).toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' }) + ')' + NL; });
-                    dm += NL + 'กด "ตกลง" = สร้างใหม่ทั้งหมด (ซ้ำ)' + NL + 'กด "ยกเลิก" = ข้ามคนที่ซ้ำ สร้างเฉพาะคนที่เหลือ';
+                    // 🛡️ กันสร้างใบแปะหน้าซ้ำ: เคยสร้างพัสดุให้คนนี้แล้วใน session นี้ -> ถามในแท็บใบแปะหน้า
                     const dupIds = d.duplicates.map(function(x) { return x.userId; });
-                    const again = confirm(dm);
+                    const again = await askShipDupInWindow(w, d.duplicates);
+                    if(again === null) return; // ปิดแท็บ = ยกเลิก
                     const sendIds = todo.map(function(b) { return b.userId; }).filter(function(id) { return again || dupIds.indexOf(id) < 0; });
                     // ข้ามคนที่ซ้ำ -> ใช้ใบแปะหน้าเดิมของพัสดุที่สร้างไว้แล้ว (ไม่ตัดเงินซ้ำ)
                     if(!again) {
@@ -10567,8 +10596,8 @@ app.post('/api/beemove/test', checkAuth, async (req, res) => {
   res.json(out);
 });
 
-// 🛡️ ประวัติการสร้างพัสดุของเพจ (ทุก session) ใช้กันสร้างใบแปะหน้าซ้ำ แม้ลบแถวลูกค้าหรือดึงเข้า session ใหม่
-const SHIP_DUP_HOURS = 10; // กันสร้างพัสดุซ้ำภายใน 10 ชม.
+// 🛡️ ประวัติการสร้างพัสดุของเพจ ใช้กันสร้างใบแปะหน้าซ้ำ "ใน session เดียวกัน" (เช่น ลบแถวลูกค้าแล้วดึงใหม่)
+// คนละ session = ออเดอร์ใหม่ สร้างพัสดุใหม่ได้เลย ไม่ต้องถาม (เดิมกันข้าม session ภายใน 10 ชม. ทำให้ไลฟ์ใหม่พิมพ์ไม่ได้)
 function shipPhoneKey(p) { const d = String(p || '').replace(/\D/g, ''); return d.length >= 9 ? d.slice(-9) : ''; }
 function recordShipLog(pageData, s, item) {
   if (!pageData.shipLog) pageData.shipLog = [];
@@ -10577,9 +10606,8 @@ function recordShipLog(pageData, s, item) {
   if (pageData.shipLog.length > 3000) pageData.shipLog.length = 3000;
 }
 function findShipDuplicate(pageData, s, uid, item) {
-  const since = Date.now() - SHIP_DUP_HOURS * 3600000;
   const phone = shipPhoneKey(item.phone);
-  return (pageData.shipLog || []).find(l => l.at >= since && !(l.sid === s.id && l.orderId && l.orderId === item.beemoveOrderId) &&
+  return (pageData.shipLog || []).find(l => l.sid === s.id && !(l.orderId && l.orderId === item.beemoveOrderId) &&
     (l.uid === uid || (item.psid && l.psid === item.psid) || (phone && l.phone === phone))) || null;
 }
 
@@ -10665,7 +10693,7 @@ app.post('/api/live/beemove/create', checkAuth, (req, res) => {
   if (!loginMode && !bm.apiKey) return res.json({ success: false, error: 'ยังไม่ได้ใส่ API Key ของ Bee Move (เมนู 🚚 ขนส่ง Bee Move)' });
   const userIds = Array.from(new Set((Array.isArray(req.body.userIds) ? req.body.userIds : []).map(String))).filter(id => s.buyers.has(id));
   if (!userIds.length) return res.json({ success: false, error: 'กรุณาเลือกลูกค้าอย่างน้อย 1 คน' });
-  // 🛡️ เคยสร้างพัสดุให้ลูกค้าคนนี้ (ชื่อเฟส / แชท / เบอร์โทรเดียวกัน) ภายใน 10 ชม. -> ถามยืนยันก่อน
+  // 🛡️ เคยสร้างพัสดุให้ลูกค้าคนนี้ (ชื่อเฟส / แชท / เบอร์โทรเดียวกัน) ใน session นี้แล้ว -> ถามยืนยันก่อน
   if (!req.body.force) {
     const dups = [];
     for (const id of userIds) {
