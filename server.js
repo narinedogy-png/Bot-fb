@@ -904,16 +904,18 @@ const PAGE_TRANSIENT = new Set(['liveSessions', 'inboxLog', 'seenComments', 'lab
 // 📜 ประวัติตรวจสลิป: เก็บ 7 วัน สูงสุด 1,500 รายการ (รูปที่ไม่ใช่สลิปเก็บแค่ 100 รายการล่าสุด)
 // =====================================================================
 const SLIP_HIST_DAYS = 7, SLIP_HIST_MAX = 1500, SLIP_HIST_NOTSLIP_MAX = 100;
+// 🖼️ รหัสที่แปลว่า "รูปนี้ไม่ใช่สลิป" (ไม่มี QR / ไม่มีรูปแบบสลิป) -> ไม่บันทึกและไม่แสดงในประวัติตรวจสลิป
+const NOT_SLIP_CODES = ['QR_NOT_FOUND', 'NOT_A_SLIP', 'INVALID_SLIP', 'QRCODE_NOT_FOUND'];
+function isNotSlipAttempt(a) { return !!a && (a.result === 'notslip' || (a.result === 'unreadable' && NOT_SLIP_CODES.includes(String(a.code || '').toUpperCase()))); }
 function slipDayKey(t) { return new Date((t || 0) + 7 * 3600000).toISOString().slice(0, 10).replace(/-/g, ''); } // วันที่ตามเวลาไทย
 function trimSlipAttempts(pd) {
   const arr = pd && pd.slipAttempts;
   if (!Array.isArray(arr)) return;
   const cutoff = Date.now() - SLIP_HIST_DAYS * 86400000;
-  let notslip = 0;
   const kept = [];
   for (const a of arr) { // ใหม่ -> เก่า
     if (!a || (a.time || 0) < cutoff) continue;
-    if (a.result === 'notslip' && ++notslip > SLIP_HIST_NOTSLIP_MAX) continue;
+    if (isNotSlipAttempt(a)) continue; // ไม่ใช่สลิป -> ไม่เก็บ (ล้างของเก่าที่เคยบันทึกไว้ด้วย)
     kept.push(a);
     if (kept.length >= SLIP_HIST_MAX) break;
   }
@@ -8883,7 +8885,7 @@ app.get('/api/slip/image', checkAuth, async (req, res) => {
 app.get('/api/slip/status', checkAuth, async (req, res) => {
   const pageData = usersDB[req.userId]?.pages[req.query.pageId];
   if (!pageData) return res.json({ success: false, error: 'ไม่พบข้อมูลเพจนี้' });
-  const allAtt = (pageData.slipAttempts || []).filter(a => a.result !== 'notslip');
+  const allAtt = (pageData.slipAttempts || []).filter(a => !isNotSlipAttempt(a));
   const PER = 30, pages = Math.max(1, Math.ceil(allAtt.length / PER));
   const page = Math.min(Math.max(0, parseInt(req.query.page, 10) || 0), pages - 1);
   const attempts = allAtt.slice(page * PER, page * PER + PER);
@@ -11249,6 +11251,16 @@ async function processSlipImageInner(targetRecord, pageId, senderId, imageUrl, a
     // ไม่ใช่สลิปแน่ ๆ (รูปพระ/รูปที่อยู่/รูปทั่วไป) -> ไม่ตอบ และไม่บันทึกในประวัติตรวจสลิป
     if (notSlipSure) {
       console.log(`🖼️ [Page: ${pageId}] รูปจาก ${senderId} ไม่ใช่สลิป -> ข้าม`);
+      return 'notslip';
+    }
+    // ระบบตรวจสลิปบอกว่าไม่พบ QR / ไม่ใช่สลิป (เช่น EasySlip: QR_NOT_FOUND) -> ไม่บันทึกในประวัติตรวจสลิป
+    // (ถ้าลูกค้ากำลังจ่ายเงิน ยังตอบให้ส่งสลิปใหม่ตามโหมดที่ตั้งไว้)
+    if (!systemErr && NOT_SLIP_CODES.includes(String(errCode || '').toUpperCase())) {
+      if (notify) {
+        labelSlipResult(targetRecord.pageData, senderId, 'unreadable');
+        await sendSlipReply(configStore.msgSlipUnreadable);
+      }
+      console.log(`🖼️ [Page: ${pageId}] รูปจาก ${senderId} ไม่ใช่สลิป (${errCode}) -> ไม่บันทึกประวัติ` + (notify ? ' · ขอสลิปใหม่' : ''));
       return 'notslip';
     }
     // ลองใหม่ครบแล้วยังไม่ได้ และลูกค้ากำลังจ่ายเงิน -> บอกลูกค้าว่าได้รับสลิปแล้ว ให้แอดมินตรวจ (ไม่ปล่อยลูกค้ารอเงียบ)
