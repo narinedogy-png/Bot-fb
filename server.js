@@ -8142,34 +8142,62 @@ app.get('/', (req, res) => {
             } catch(e) {}
         }
 
-        // 🛡️ ถามเรื่องพัสดุซ้ำ "ในแท็บใบแปะหน้า" (แท็บที่กำลังดูอยู่) แทนกล่อง confirm ในแท็บเดิม
-        // (กล่อง confirm ในแท็บที่อยู่ข้างหลัง Chrome ไม่แสดง -> แท็บใหม่ค้างที่ "กำลังสร้างเลขพัสดุ...")
-        // คืนค่า true = สร้างใหม่ (ซ้ำ) · false = ข้ามคนที่ซ้ำ · null = ปิดแท็บ (ยกเลิก)
+        // 🛡️ ป็อปอัพแจ้งเตือนพัสดุซ้ำ (session นี้ หรือภายใน 24 ชม.) "ในแท็บใบแปะหน้า" ให้เลือกทีละคน: พิมพ์ / ยกเลิก
+        // (กล่อง confirm ในแท็บที่อยู่ข้างหลัง Chrome ไม่แสดง -> จึงถามในแท็บที่กำลังดูอยู่)
+        // คืนค่า = รายชื่อ userId ที่เลือก "พิมพ์" (สร้างพัสดุใหม่) · null = ปิดแท็บ (ยกเลิกทั้งหมด)
         function askShipDupInWindow(w, dups) {
             return new Promise(function(resolve) {
                 let done = false;
+                const pick = {}; // userId -> true = พิมพ์ · false = ยกเลิก
+                dups.forEach(function(x) { pick[x.userId] = false; });
                 const finish = function(v) { if(done) return; done = true; clearInterval(t); resolve(v); };
                 const t = setInterval(function() { if(w.closed) finish(null); }, 500);
+                const chosen = function() { return dups.filter(function(x) { return pick[x.userId]; }).map(function(x) { return x.userId; }); };
                 try {
-                    let li = '';
-                    dups.slice(0, 15).forEach(function(x) {
-                        li += '<li>' + escapeHtml(x.name) + ' · ' + escapeHtml(x.trackingNo || 'รอเลขพัสดุ') + ' <span style="color:#94a3b8">(' + escapeHtml(new Date(x.at).toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' })) + ')</span></li>';
+                    const btn = 'padding:7px 14px;border-radius:9px;font-size:14px;font-weight:600;cursor:pointer;margin:2px;';
+                    let rows = '';
+                    dups.forEach(function(x, i) {
+                        const when = new Date(x.at).toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' });
+                        rows += '<tr style="border-top:1px solid #e2e8f0"><td style="padding:8px 4px"><b>' + escapeHtml(x.name) + '</b>'
+                            + '<div style="font-size:12px;color:#64748b">สร้างแล้ว: ' + escapeHtml(x.trackingNo || 'รอเลขพัสดุ') + ' · ' + escapeHtml(x.session || '') + ' · ' + escapeHtml(when) + '</div></td>'
+                            + '<td style="padding:8px 4px;white-space:nowrap;text-align:right">'
+                            + '<button data-i="' + i + '" data-v="1" style="' + btn + '">🖨️ พิมพ์</button>'
+                            + '<button data-i="' + i + '" data-v="0" style="' + btn + '">✖ ยกเลิก</button></td></tr>';
                     });
-                    const btn = 'padding:10px 18px;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;margin:6px;';
                     w.document.open();
-                    w.document.write('<!DOCTYPE html><html lang="th"><head><meta charset="UTF-8"><title>ใบแปะหน้า Bee Move</title></head>'
-                        + '<body style="font-family:sans-serif;max-width:620px;margin:40px auto;padding:0 16px;color:#334155">'
-                        + '<h3>⚠️ พบ ' + dups.length + ' คนที่สร้างพัสดุไปแล้วใน session นี้</h3>'
-                        + '<ul style="line-height:1.9">' + li + '</ul>'
-                        + '<div style="text-align:center;margin-top:24px">'
-                        + '<button id="bm-skip" style="' + btn + 'background:#059669;color:#fff;border:0">ข้ามคนที่ซ้ำ (ใช้ใบแปะหน้าเดิม)</button>'
-                        + '<button id="bm-again" style="' + btn + 'background:#fff;color:#b91c1c;border:1px solid #fca5a5">สร้างพัสดุใหม่ทั้งหมด (ซ้ำ · ตัดเงินอีกครั้ง)</button>'
+                    w.document.write('<!DOCTYPE html><html lang="th"><head><meta charset="UTF-8"><title>⚠️ พบพัสดุซ้ำ</title></head>'
+                        + '<body style="font-family:sans-serif;background:#f1f5f9;margin:0;padding:30px 12px;color:#334155">'
+                        + '<div style="max-width:640px;margin:0 auto;background:#fff;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,.12);padding:22px">'
+                        + '<h3 style="margin:0 0 6px;color:#b45309">⚠️ แจ้งเตือน: สร้างพัสดุซ้ำ ' + dups.length + ' รายการ</h3>'
+                        + '<div style="font-size:13px;color:#64748b;margin-bottom:10px">ลูกค้าเหล่านี้เคยสร้างพัสดุไปแล้วใน session นี้ หรือภายใน 24 ชม. (ชื่อเฟส/แชท/เบอร์โทรเดียวกัน)<br>'
+                        + 'เลือก <b>พิมพ์</b> = สร้างพัสดุใหม่ + พิมพ์ใบแปะหน้า (ตัดค่าส่งอีกครั้ง) · <b>ยกเลิก</b> = ไม่สร้าง ไม่พิมพ์</div>'
+                        + '<div style="text-align:right;font-size:13px"><a href="#" id="bm-all1">พิมพ์ทั้งหมด</a> · <a href="#" id="bm-all0">ยกเลิกทั้งหมด</a></div>'
+                        + '<table style="width:100%;border-collapse:collapse">' + rows + '</table>'
+                        + '<div style="text-align:center;margin-top:18px"><button id="bm-ok" style="padding:11px 22px;border-radius:10px;font-size:15px;font-weight:700;cursor:pointer;background:#059669;color:#fff;border:0"></button></div>'
                         + '</div></body></html>');
                     w.document.close();
-                    w.document.getElementById('bm-skip').onclick = function() { finish(false); };
-                    w.document.getElementById('bm-again').onclick = function() { finish(true); };
+                    const doc = w.document;
+                    const paint = function() {
+                        doc.querySelectorAll('button[data-i]').forEach(function(b) {
+                            const x = dups[Number(b.getAttribute('data-i'))];
+                            const on = (b.getAttribute('data-v') === '1') === !!pick[x.userId];
+                            const print = b.getAttribute('data-v') === '1';
+                            b.style.background = on ? (print ? '#2563eb' : '#dc2626') : '#fff';
+                            b.style.color = on ? '#fff' : '#475569';
+                            b.style.border = on ? '0' : '1px solid #cbd5e1';
+                        });
+                        const n = chosen().length;
+                        doc.getElementById('bm-ok').textContent = 'ยืนยัน (พิมพ์ ' + n + ' · ยกเลิก ' + (dups.length - n) + ')';
+                    };
+                    doc.querySelectorAll('button[data-i]').forEach(function(b) {
+                        b.onclick = function() { pick[dups[Number(b.getAttribute('data-i'))].userId] = b.getAttribute('data-v') === '1'; paint(); };
+                    });
+                    doc.getElementById('bm-all1').onclick = function(e) { e.preventDefault(); dups.forEach(function(x) { pick[x.userId] = true; }); paint(); };
+                    doc.getElementById('bm-all0').onclick = function(e) { e.preventDefault(); dups.forEach(function(x) { pick[x.userId] = false; }); paint(); };
+                    doc.getElementById('bm-ok').onclick = function() { finish(chosen()); };
+                    paint();
                     w.focus();
-                } catch(e) { finish(confirm('พบ ' + dups.length + ' คนที่สร้างพัสดุไปแล้วใน session นี้' + NL + 'ตกลง = สร้างใหม่ (ซ้ำ) · ยกเลิก = ข้ามคนที่ซ้ำ')); }
+                } catch(e) { finish(confirm('⚠️ พบ ' + dups.length + ' คนที่สร้างพัสดุไปแล้วใน session นี้ หรือภายใน 24 ชม.' + NL + 'ตกลง = พิมพ์ (สร้างใหม่ทั้งหมด) · ยกเลิก = ไม่สร้างคนที่ซ้ำ') ? dups.map(function(x) { return x.userId; }) : []); }
             });
         }
 
@@ -8197,6 +8225,8 @@ app.get('/', (req, res) => {
         async function printBeemoveLabels() {
             const ids = selectedBeemoveIds();
             if(!ids.length) return alert('ลูกค้าที่เลือกยังไม่มีพัสดุใน Bee Move กด "สร้างเลขพัสดุ + พิมพ์ใบแปะหน้า A6" ก่อน');
+            const wait = getSelectedBuyers().filter(function(b) { return b.beemoveOrderId && !b.trackingNo; }).length;
+            if(wait && !confirm('มี ' + wait + ' รายการที่ยังไม่ได้เลขพัสดุจากขนส่ง จะยังไม่มีใบแปะหน้าในไฟล์' + NL + 'พิมพ์เฉพาะรายการที่พร้อมก่อนหรือไม่?')) return;
             const w = window.open('', '_blank');
             if(!w) return alert('เบราว์เซอร์บล็อกหน้าต่างใหม่ กรุณาอนุญาต pop-up แล้วลองอีกครั้ง');
             openBeemoveLabel(w, ids);
@@ -8216,7 +8246,7 @@ app.get('/', (req, res) => {
             // เปิดหน้าต่างไว้ก่อน (กันเบราว์เซอร์บล็อก pop-up) แล้วค่อยใส่ใบแปะหน้าเมื่อสร้างเสร็จ
             const w = window.open('', '_blank');
             if(!w) return alert('เบราว์เซอร์บล็อกหน้าต่างใหม่ กรุณาอนุญาต pop-up แล้วลองอีกครั้ง');
-            const uids = list.map(function(b) { return b.userId; });
+            let uids = list.map(function(b) { return b.userId; });
             let skippedOrderIds = [];
             let skippedUids = [];
 
@@ -8228,25 +8258,25 @@ app.get('/', (req, res) => {
                 });
                 let d = await res.json();
                 if(!d.success && d.duplicates && d.duplicates.length) {
-                    // 🛡️ กันสร้างใบแปะหน้าซ้ำ: เคยสร้างพัสดุให้คนนี้แล้วใน session นี้ -> ถามในแท็บใบแปะหน้า
+                    // 🛡️ แจ้งเตือนพัสดุซ้ำ (session นี้ หรือภายใน 24 ชม.) -> ป็อปอัพให้เลือกทีละคน พิมพ์ / ยกเลิก
                     const dupIds = d.duplicates.map(function(x) { return x.userId; });
-                    const again = await askShipDupInWindow(w, d.duplicates);
-                    if(again === null) return; // ปิดแท็บ = ยกเลิก
-                    const sendIds = todo.map(function(b) { return b.userId; }).filter(function(id) { return again || dupIds.indexOf(id) < 0; });
-                    // ข้ามคนที่ซ้ำ -> ใช้ใบแปะหน้าเดิมของพัสดุที่สร้างไว้แล้ว (ไม่ตัดเงินซ้ำ)
-                    if(!again) {
-                        skippedOrderIds = d.duplicates.map(function(x) { return x.orderId; }).filter(Boolean);
-                        skippedUids = d.duplicates.filter(function(x) { return x.orderId; }).map(function(x) { return x.userId; });
-                    }
+                    const printDup = await askShipDupInWindow(w, d.duplicates);
+                    if(printDup === null) return; // ปิดแท็บ = ยกเลิกทั้งหมด
+                    const cancelIds = dupIds.filter(function(id) { return printDup.indexOf(id) < 0; });
+                    const sendIds = todo.map(function(b) { return b.userId; }).filter(function(id) { return cancelIds.indexOf(id) < 0; });
+                    // คนที่กด "ยกเลิก" -> ไม่สร้าง ไม่พิมพ์ · เอาติ๊กถูกออก (ไม่ต้องถามซ้ำรอบหน้า)
+                    skippedUids = cancelIds.slice();
+                    uids = uids.filter(function(id) { return cancelIds.indexOf(id) < 0; });
                     if(!sendIds.length) {
-                        if(skippedOrderIds.length) {
-                            const have = list.filter(function(b) { return b.beemoveOrderId; });
-                            unselectBuyers(skippedUids.concat(have.map(function(b) { return b.userId; })));
-                            openBeemoveLabel(w, have.map(function(b) { return b.beemoveOrderId; }).concat(skippedOrderIds));
+                        unselectBuyers(skippedUids);
+                        const have = list.filter(function(b) { return b.beemoveOrderId && uids.indexOf(b.userId) >= 0; });
+                        if(have.length) {
+                            unselectBuyers(have.map(function(b) { return b.userId; }));
+                            openBeemoveLabel(w, have.map(function(b) { return b.beemoveOrderId; }));
                             return;
                         }
-                        w.close();
-                        return alert('ไม่ได้สร้างพัสดุใหม่ เพราะกด "ยกเลิก" (ข้ามคนที่เคยสร้างแล้ว)' + NL + 'และไม่พบใบแปะหน้าเดิมของพัสดุนั้น' + NL + NL + 'ถ้าต้องการสร้างใหม่ ให้กดอีกครั้งแล้วเลือก "ตกลง"');
+                        writeWaitPage(w, '✖ ยกเลิกแล้ว ไม่ได้สร้างพัสดุซ้ำ (ปิดแท็บนี้ได้)');
+                        return;
                     }
                     d = await (await fetch(liveUrl('/api/live/beemove/create', '&sid=' + currentLiveId), {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -8270,17 +8300,54 @@ app.get('/', (req, res) => {
                 }
             }
             await loadBuyers();
-            const ids = buyersList.filter(function(b) { return uids.indexOf(b.userId) >= 0 && b.beemoveOrderId; })
-                .map(function(b) { return b.beemoveOrderId; });
+            // ⏳ บางขนส่งให้เลขพัสดุช้า -> Bee Move ยังไม่มีใบแปะหน้าของรายการนั้น (ไฟล์จะขาดใบนั้นไป)
+            // รอจนทุกรายการได้เลขพัสดุก่อนแล้วค่อยพิมพ์ (สูงสุด 3 นาที · กด "พิมพ์เท่าที่มีตอนนี้" ได้)
+            const mine = function() { return buyersList.filter(function(b) { return uids.indexOf(b.userId) >= 0 && b.beemoveOrderId; }); };
+            const pendingNow = function() { return mine().filter(function(b) { return !b.trackingNo; }); };
+            if(pendingNow().length && !w.closed) {
+                let printNow = false;
+                writeLabelWaitPage(w, function() { printNow = true; });
+                for(let i = 0; i < 90 && !printNow && !w.closed; i++) {
+                    const p = pendingNow().length;
+                    if(!p) break;
+                    setLabelWaitText(w, '⏳ รอเลขพัสดุจากขนส่ง ' + p + ' รายการ (ได้เลขแล้ว ' + (mine().length - p) + ' รายการ)', 'บางขนส่งให้เลขพัสดุช้า ระบบจะพิมพ์ใบแปะหน้าให้ครบเมื่อได้เลขทุกรายการ');
+                    await new Promise(function(r) { setTimeout(r, 2000); });
+                    await loadBuyers(); // แท็บนี้อยู่ข้างหลัง -> ต้องดึงเอง (รีเฟรชอัตโนมัติหยุดตอนแท็บไม่แสดง)
+                }
+                if(w.closed) return;
+            }
+            const ready = mine().filter(function(b) { return b.trackingNo; });
+            const waiting = mine().filter(function(b) { return !b.trackingNo; });
+            const ids = ready.map(function(b) { return b.beemoveOrderId; });
             skippedOrderIds.forEach(function(id) { if(ids.indexOf(id) < 0) ids.push(id); });
             if(!ids.length) {
-                writeWaitPage(w, '❌ ไม่มีพัสดุที่สร้างสำเร็จ ดูสาเหตุในช่องเลขพัสดุของตาราง');
+                writeWaitPage(w, waiting.length ? '⏳ ยังไม่ได้เลขพัสดุจากขนส่ง ' + waiting.length + ' รายการ ยังพิมพ์ใบแปะหน้าไม่ได้ · เมื่อได้เลขแล้ว (ช่องเลขพัสดุในตาราง) กด "พิมพ์ใบแปะหน้า Bee Move ซ้ำ"'
+                    : '❌ ไม่มีพัสดุที่สร้างสำเร็จ ดูสาเหตุในช่องเลขพัสดุของตาราง');
                 return;
             }
-            // ✅ สร้าง/พิมพ์เสร็จ -> เอาติ๊กถูกออกจากคนที่ได้ใบแปะหน้าแล้ว (คนที่สร้างไม่สำเร็จยังติ๊กไว้ให้ลองใหม่)
-            const doneUids = buyersList.filter(function(b) { return uids.indexOf(b.userId) >= 0 && b.beemoveOrderId; }).map(function(b) { return b.userId; });
-            unselectBuyers(doneUids.concat(skippedUids));
+            // ✅ เอาติ๊กถูกออกจากคนที่ได้ใบแปะหน้าแล้ว · คนที่สร้างไม่สำเร็จ/ยังรอเลขพัสดุ ยังติ๊กไว้ให้พิมพ์ซ้ำ
+            unselectBuyers(ready.map(function(b) { return b.userId; }).concat(skippedUids));
+            if(waiting.length) {
+                const sp = document.getElementById('lv-ship-progress');
+                if(sp) { sp.classList.remove('hidden'); sp.innerText = '⚠️ พิมพ์แล้ว ' + ready.length + ' รายการ · ยังรอเลขพัสดุจากขนส่ง ' + waiting.length + ' รายการ (ยังติ๊กไว้) · เมื่อได้เลขแล้วกด "พิมพ์ใบแปะหน้า Bee Move ซ้ำ"'; }
+            }
             openBeemoveLabel(w, ids);
+        }
+        // หน้ารอเลขพัสดุในแท็บใบแปะหน้า (มีปุ่มพิมพ์เท่าที่มีตอนนี้)
+        function writeLabelWaitPage(w, onPrintNow) {
+            try {
+                w.document.open();
+                w.document.write('<!DOCTYPE html><html lang="th"><head><meta charset="UTF-8"><title>ใบแปะหน้า Bee Move</title></head>'
+                    + '<body style="font-family:sans-serif;text-align:center;padding-top:60px;color:#334155">'
+                    + '<h3 id="bm-wait-t">⏳ รอเลขพัสดุจากขนส่ง...</h3><p id="bm-wait-s" style="color:#64748b"></p>'
+                    + '<button id="bm-print-now" style="margin-top:16px;padding:10px 18px;border-radius:10px;font-size:15px;cursor:pointer;background:#fff;border:1px solid #cbd5e1">พิมพ์เท่าที่มีตอนนี้</button>'
+                    + '</body></html>');
+                w.document.close();
+                w.document.getElementById('bm-print-now').onclick = onPrintNow;
+            } catch(e) {}
+        }
+        function setLabelWaitText(w, title, sub) {
+            try { w.document.getElementById('bm-wait-t').textContent = title; w.document.getElementById('bm-wait-s').textContent = sub || ''; } catch(e) {}
         }
         // =========================================================
 
@@ -10596,8 +10663,9 @@ app.post('/api/beemove/test', checkAuth, async (req, res) => {
   res.json(out);
 });
 
-// 🛡️ ประวัติการสร้างพัสดุของเพจ ใช้กันสร้างใบแปะหน้าซ้ำ "ใน session เดียวกัน" (เช่น ลบแถวลูกค้าแล้วดึงใหม่)
-// คนละ session = ออเดอร์ใหม่ สร้างพัสดุใหม่ได้เลย ไม่ต้องถาม (เดิมกันข้าม session ภายใน 10 ชม. ทำให้ไลฟ์ใหม่พิมพ์ไม่ได้)
+// 🛡️ ประวัติการสร้างพัสดุของเพจ ใช้เตือนสร้างพัสดุซ้ำ: session เดียวกัน (ทุกเวลา) + คนละ session ภายใน 24 ชม.
+// เจอซ้ำ -> หน้าเว็บขึ้นป็อปอัพให้เลือกทีละคน "พิมพ์ (สร้างใหม่)" หรือ "ยกเลิก" (ไม่บล็อก พิมพ์ได้เสมอถ้าเลือกพิมพ์)
+const SHIP_DUP_HOURS = Math.max(0, Number(process.env.SHIP_DUP_HOURS || 24));
 function shipPhoneKey(p) { const d = String(p || '').replace(/\D/g, ''); return d.length >= 9 ? d.slice(-9) : ''; }
 function recordShipLog(pageData, s, item) {
   if (!pageData.shipLog) pageData.shipLog = [];
@@ -10607,7 +10675,8 @@ function recordShipLog(pageData, s, item) {
 }
 function findShipDuplicate(pageData, s, uid, item) {
   const phone = shipPhoneKey(item.phone);
-  return (pageData.shipLog || []).find(l => l.sid === s.id && !(l.orderId && l.orderId === item.beemoveOrderId) &&
+  const since = Date.now() - SHIP_DUP_HOURS * 3600 * 1000;
+  return (pageData.shipLog || []).find(l => (l.sid === s.id || l.at >= since) && !(l.orderId && l.orderId === item.beemoveOrderId) &&
     (l.uid === uid || (item.psid && l.psid === item.psid) || (phone && l.phone === phone))) || null;
 }
 
@@ -10632,6 +10701,7 @@ async function runShipJob(pageData, s, userIds, labelUserIds) {
       item.partnerName = r.partnerName;
       item.shipStatus = 'created';
       item.shipNote = r.trackingNo ? '' : 'สร้างแล้ว รอเลขพัสดุจากขนส่ง';
+      if (r.trackingNo) markAwbReady(r.id);
       recordShipLog(pageData, s, { ...item, userId: uid });
       job.created++;
       // ⚡ ส่งเลขพัสดุให้ลูกค้าทางแชทแบบเบื้องหลัง ไม่ต้องรอ
@@ -10664,9 +10734,12 @@ async function runShipJob(pageData, s, userIds, labelUserIds) {
   await Promise.all(Array.from({ length: Math.min(5, userIds.length) }, worker));
 
   // ⚡ เริ่มดึงใบแปะหน้าล่วงหน้าทันที (หน้าเว็บขอเมื่อไหร่ได้ไฟล์เร็ว)
-  const ids = (labelUserIds && labelUserIds.length ? labelUserIds : userIds)
-    .map(uid => s.buyers.get(uid)).filter(b => b && b.beemoveOrderId).map(b => b.beemoveOrderId);
-  if (ids.length) getBeemoveLabel(bm, ids, 'A6').catch(() => {}); // หน้าเว็บขอขนาด A6
+  // (เฉพาะเมื่อทุกรายการได้เลขพัสดุแล้ว · ยังมีรายการรอเลข = หน้าเว็บจะรอเลขครบก่อนแล้วค่อยขอใบแปะหน้า)
+  const lbl = (labelUserIds && labelUserIds.length ? labelUserIds : userIds).map(uid => s.buyers.get(uid)).filter(b => b && b.beemoveOrderId);
+  if (lbl.length && lbl.every(b => b.trackingNo)) {
+    lbl.forEach(b => markAwbReady(b.beemoveOrderId));
+    getBeemoveLabel(bm, lbl.map(b => b.beemoveOrderId), 'A6').catch(() => {}); // หน้าเว็บขอขนาด A6
+  }
 
   job.running = false;
   job.message = 'สร้างพัสดุเสร็จ: สำเร็จ ' + job.created + ' · ล้มเหลว ' + job.failed + (job.skipped ? ' · มีเลขอยู่แล้ว ' + job.skipped : '') + ' (' + ((Date.now() - t0) / 1000).toFixed(1) + ' วิ)';
@@ -10693,7 +10766,7 @@ app.post('/api/live/beemove/create', checkAuth, (req, res) => {
   if (!loginMode && !bm.apiKey) return res.json({ success: false, error: 'ยังไม่ได้ใส่ API Key ของ Bee Move (เมนู 🚚 ขนส่ง Bee Move)' });
   const userIds = Array.from(new Set((Array.isArray(req.body.userIds) ? req.body.userIds : []).map(String))).filter(id => s.buyers.has(id));
   if (!userIds.length) return res.json({ success: false, error: 'กรุณาเลือกลูกค้าอย่างน้อย 1 คน' });
-  // 🛡️ เคยสร้างพัสดุให้ลูกค้าคนนี้ (ชื่อเฟส / แชท / เบอร์โทรเดียวกัน) ใน session นี้แล้ว -> ถามยืนยันก่อน
+  // 🛡️ เคยสร้างพัสดุให้ลูกค้าคนนี้ (ชื่อเฟส / แชท / เบอร์โทรเดียวกัน) ใน session นี้ หรือภายใน 24 ชม. -> ถามยืนยันก่อน
   if (!req.body.force) {
     const dups = [];
     for (const id of userIds) {
@@ -10740,6 +10813,7 @@ app.post('/beemove/webhook/:key', async (req, res) => {
     if (ev.status) { item.bmStatus = ev.status; item.bmStatusAt = Date.now(); }
     const gotNewTracking = ev.awb && !item.trackingNo;
     if (gotNewTracking) { item.trackingNo = ev.awb; item.shipNote = ''; }
+    if (item.trackingNo) markAwbReady(item.beemoveOrderId); // ใบแปะหน้าพร้อมแล้ว
 
     try {
       if (gotNewTracking) await autoNotifyTracking(pageData, bm, item);
@@ -10781,7 +10855,17 @@ async function fetchBeemoveLabelRaw(bm, ids, size) {
   }
   throw lastErr;
 }
+// พัสดุที่ได้เลขพัสดุจากขนส่งแล้ว (Bee Move มีใบแปะหน้าให้แล้ว) · ยังไม่ได้เลข = Bee Move ยังไม่ใส่ในไฟล์ใบแปะหน้า
+const bmAwbReady = new Set();
+function markAwbReady(orderId) {
+  if (!orderId) return;
+  bmAwbReady.add(String(orderId));
+  if (bmAwbReady.size > 20000) bmAwbReady.delete(bmAwbReady.values().next().value);
+}
 function getBeemoveLabel(bm, ids, size) {
+  // ⚠️ มีพัสดุที่ยังไม่ได้เลข -> ไฟล์จาก Bee Move จะขาดใบนั้น -> ดึงใหม่ทุกครั้ง ไม่เก็บไว้ใช้ซ้ำ
+  // (เดิมเก็บไฟล์ที่ขาดไว้ 10 นาที ทำให้บางรายการไม่ได้พิมพ์ แม้ภายหลังได้เลขพัสดุแล้ว)
+  if (!ids.every(id => bmAwbReady.has(String(id)))) return fetchBeemoveLabelRaw(bm, ids, size);
   const key = labelCacheKey(bm, ids, size);
   const c = beemoveLabelCache.get(key);
   if (c && Date.now() - c.at < 10 * 60 * 1000) return c.promise;
